@@ -62,7 +62,7 @@ Rust 1.100 · axum 0.8 · tokio · redb · minijinja · pulldown-cmark
 | 缓存预热 | — | 8 个页面 / 16 ms | — | — |
 | 清空缓存后首字节 | 1 | 首页 0.57 ms / 文章页 2.3 ms | — | — |
 
-体积：首页 7.4 KB → brotli 2.2 KB；文章页 10.3 KB → brotli 3.4 KB；归档 4.6 KB → brotli 1.5 KB；回访走 304，响应体 0 字节。空闲 RSS 13 MB，二进制 5.6 MB。
+体积：首页 7.4 KB → brotli 2.2 KB；文章页 10.3 KB → brotli 3.4 KB；归档 4.6 KB → brotli 1.5 KB；回访走 304，响应体 0 字节。空闲 RSS 16 MB，二进制 7.3 MB（strip 后）。
 
 > 这台机器是共享 2 vCPU，邻居一忙数字会掉 30% 以上，所以看趋势比看绝对值更靠谱。同一次运行里，`/healthz`（不碰缓存）与文章页的差值约 5–7 µs，那就是命中缓存的完整开销。
 
@@ -151,7 +151,7 @@ cargo build --release
 
 ### 6.1 Docker（推荐）
 
-多阶段构建：`rust:1.100-slim-bookworm` 编译，`debian:bookworm-slim` 运行。程序本体只有 5.6 MB，其余基本是 debian-slim 基础层。容器以 UID `10001` 非 root 运行，带 `HEALTHCHECK`。
+多阶段构建：`rust:1.100-slim-bookworm` 编译，`debian:bookworm-slim` 运行。程序本体 7.3 MB，其余基本是 debian-slim 基础层。容器以 UID `10001` 非 root 运行，带 `HEALTHCHECK`。
 
 ```bash
 docker compose up -d --build     # 首次启动
