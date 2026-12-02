@@ -53,7 +53,12 @@ impl Lang {
         }
     }
 
-    /// 从 Accept-Language 里挑一门支持的语言：按 q 值排序后取第一个认识的
+    /// 从 Accept-Language 里挑一门支持的语言：按 q 值排序后取第一个认识的。
+    ///
+    /// 当前**没有**接进默认判定：产品要求「默认中文、访客手动切换」，
+    /// 按浏览器语言自动切会让站长的选择失效（英文系统的中文访客会看到英文）。
+    /// 保留这个实现，是为了将来做「自动识别」开关时不必重写解析。
+    #[allow(dead_code)]
     pub fn from_accept(raw: &str) -> Option<Self> {
         let mut items: Vec<(f32, Self)> = Vec::new();
         for part in raw.split(',') {
