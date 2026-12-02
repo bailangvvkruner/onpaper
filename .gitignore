@@ -18,3 +18,8 @@ Thumbs.db
 
 # 视觉验收截图（仓库只保留 docs/ 里压缩过的预览图）
 shots/
+
+# 本地脚本产生的凭据
+tools/.gh-token
+tools/.gh-state.json
+tools/.gh-repo

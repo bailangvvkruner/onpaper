@@ -1,5 +1,8 @@
 # OnPaper · 纸上
 
+[![CI](https://github.com/q815881722/onpaper/actions/workflows/ci.yml/badge.svg)](https://github.com/q815881722/onpaper/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 一个用纯 Rust 写的自托管博客引擎。目标不是功能最多，而是**在极小体积内做到极低延迟与高并发**。
 
 ```
@@ -102,7 +105,7 @@ tools/          压测、渗透、导入测试、性能与截图脚本
 最快的方式是 Docker，一条命令起来，**默认账号 `admin` / 密码 `admin`**：
 
 ```bash
-git clone https://github.com/<你的账号>/onpaper.git
+git clone https://github.com/q815881722/onpaper.git
 cd onpaper
 docker compose up -d --build
 ```
@@ -192,7 +195,7 @@ docker run --rm -v onpaper-data:/data -v "$PWD":/backup alpine \
 ### 6.2 直接部署（systemd）
 
 ```bash
-git clone <repo> /opt/onpaper && cd /opt/onpaper
+git clone https://github.com/q815881722/onpaper.git /opt/onpaper && cd /opt/onpaper
 cargo build --release
 install -m755 target/release/onpaper /usr/local/bin/onpaper
 mkdir -p /var/lib/onpaper
