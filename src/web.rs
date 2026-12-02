@@ -139,7 +139,7 @@ fn index_page(
                 pager => pager,
                 show_hero => page == 1,
                 tag_count => data.tags.len(),
-                updated => util::fmt_date_zh(last_modified(data)),
+                updated => util::fmt_date(last_modified(data), lang),
                 nav => "home",
             },
         )?;
@@ -207,7 +207,7 @@ fn post_page(
             title: post.title.clone(),
             html,
             toc,
-            date_text: util::fmt_date_zh(post.sort_ts()),
+            date_text: util::fmt_date(post.sort_ts(), lang),
             date_iso: util::fmt_iso(post.sort_ts()),
             minutes: markdown::reading_minutes(&plain),
             characters: markdown::char_count(&plain),
@@ -376,7 +376,7 @@ pub async fn search(
         Ok(html) => html,
         Err(err) => {
             tracing::error!("搜索页渲染失败: {err:#}");
-            return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "搜索暂时不可用");
+            return render::error_page_lang(StatusCode::INTERNAL_SERVER_ERROR, lang, crate::i18n::t(lang, "err.search_down"));
         }
     };
     render::html_response(html, "no-store")
@@ -433,7 +433,7 @@ fn static_page(
             title: post.title.clone(),
             html,
             toc,
-            date_text: util::fmt_date_zh(post.sort_ts()),
+            date_text: util::fmt_date(post.sort_ts(), lang),
             date_iso: util::fmt_iso(post.sort_ts()),
             minutes: markdown::reading_minutes(&plain),
             characters: markdown::char_count(&plain),
@@ -515,7 +515,11 @@ fn safe_local_path(raw: &str) -> Option<String> {
     Some(path.to_string())
 }
 
-pub async fn set_lang(Path(code): Path<String>, headers: HeaderMap) -> Response {
+pub async fn set_lang(
+    State(st): State<AppState>,
+    Path(code): Path<String>,
+    headers: HeaderMap,
+) -> Response {
     let lang = crate::i18n::Lang::from_code(&code).unwrap_or(crate::i18n::Lang::Zh);
     let mut target = headers
         .get(header::REFERER)
@@ -526,11 +530,20 @@ pub async fn set_lang(Path(code): Path<String>, headers: HeaderMap) -> Response 
     if HeaderValue::from_str(&target).is_err() {
         target = "/".to_string();
     }
-    let cookie = format!(
-        "{}={}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly",
-        crate::i18n::COOKIE,
-        lang.code()
-    );
+    // 站点跑在 HTTPS 上时必须带 Secure，否则这条偏好会在明文连接里裸奔
+    let cookie = if st.cfg.secure {
+        format!(
+            "{}={}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly; Secure",
+            crate::i18n::COOKIE,
+            lang.code()
+        )
+    } else {
+        format!(
+            "{}={}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly",
+            crate::i18n::COOKIE,
+            lang.code()
+        )
+    };
     let mut res = Redirect::to(&target).into_response();
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         res.headers_mut().append(header::SET_COOKIE, value);
@@ -573,12 +586,13 @@ pub async fn feed(State(st): State<AppState>, headers: HeaderMap) -> Response {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
          <rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" \
          xmlns:content=\"http://purl.org/rss/1.0/modules/content/\"><channel>\
-         <title>{title}</title><link>{base}</link><description>{desc}</description>\
-         <language>zh-CN</language><lastBuildDate>{now}</lastBuildDate>\
+         <title>{title}</title><link>{base}/</link><description>{desc}</description>\
+         <language>{lang}</language><lastBuildDate>{now}</lastBuildDate>\
          <atom:link href=\"{base}/feed.xml\" rel=\"self\" type=\"application/rss+xml\"/>\
          {items}</channel></rss>",
         title = xml_escape(&data.settings.title),
         desc = xml_escape(&data.settings.description),
+        lang = crate::i18n::site_default(&data.settings.language).code(),
         now = chrono_pubdate(util::now_secs()),
         items = items
     );
@@ -641,10 +655,16 @@ pub async fn sitemap(State(st): State<AppState>, headers: HeaderMap) -> Response
 
 pub async fn robots(State(st): State<AppState>) -> Response {
     let base = st.base_url();
-    let body = format!(
-        "User-agent: *\nAllow: /\nDisallow: /admin\nSitemap: {}/sitemap.xml\n",
-        base.trim_end_matches('/')
-    );
+    // robots.txt 的 Sitemap 只接受绝对地址。没配置对外地址时宁可不写，
+    // 也不要写一条带内网端口的地址把源站暴露出去。
+    let body = if base.is_empty() {
+        "User-agent: *\nAllow: /\nDisallow: /admin\n".to_string()
+    } else {
+        format!(
+            "User-agent: *\nAllow: /\nDisallow: /admin\nSitemap: {}/sitemap.xml\n",
+            base.trim_end_matches('/')
+        )
+    };
     let mut res = Response::new(Body::from(body));
     res.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
@@ -662,7 +682,7 @@ pub async fn manifest(State(st): State<AppState>) -> Response {
         "display": "standalone",
         "background_color": "#faf8f4",
         "theme_color": "#faf8f4",
-        "lang": "zh-CN",
+        "lang": crate::i18n::site_default(&data.settings.language).code(),
         "icons": [
             { "src": "/assets/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
             { "src": "/assets/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
@@ -716,23 +736,29 @@ fn chrono_pubdate(ts: i64) -> String {
 
 /* ----------------------------- 静态文件 ----------------------------- */
 
+/// 文件找不到时的错误页：跟着访客的 Cookie 语言走，站点默认这里拿不到就按中文
+fn file_missing(headers: &HeaderMap) -> Response {
+    let lang = crate::i18n::from_headers(headers, "zh-CN");
+    render::error_page_lang(StatusCode::NOT_FOUND, lang, crate::i18n::t(lang, "err.file_missing"))
+}
+
 pub async fn asset(State(st): State<AppState>, headers: HeaderMap, Path(path): Path<String>) -> Response {
     match st.assets.get(&path) {
         Some(asset) => asset.respond(&headers, false),
-        None => render::error_page(StatusCode::NOT_FOUND, "文件不存在"),
+        None => file_missing(&headers),
     }
 }
 
 /// 上传文件：支持 Range 请求（视频拖动进度条必需）、ETag 协商与流式输出
 pub async fn upload_file(State(st): State<AppState>, headers: HeaderMap, Path(path): Path<String>) -> Response {
     let Some(rel) = media::safe_rel_path(&path) else {
-        return render::error_page(StatusCode::NOT_FOUND, "文件不存在");
+        return file_missing(&headers);
     };
     let full = st.cfg.data_dir.join("uploads").join(&rel);
 
     let meta = match tokio::fs::metadata(&full).await {
         Ok(meta) if meta.is_file() => meta,
-        _ => return render::error_page(StatusCode::NOT_FOUND, "文件不存在"),
+        _ => return file_missing(&headers),
     };
     let size = meta.len();
     let modified = meta
@@ -766,7 +792,7 @@ pub async fn upload_file(State(st): State<AppState>, headers: HeaderMap, Path(pa
 
     let mut file = match tokio::fs::File::open(&full).await {
         Ok(f) => f,
-        Err(_) => return render::error_page(StatusCode::NOT_FOUND, "文件不存在"),
+        Err(_) => return file_missing(&headers),
     };
 
     let range = parse_range(&headers, size);
@@ -777,7 +803,12 @@ pub async fn upload_file(State(st): State<AppState>, headers: HeaderMap, Path(pa
 
     if start > 0 {
         if file.seek(SeekFrom::Start(start)).await.is_err() {
-            return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "读取文件失败");
+            let lang = crate::i18n::from_headers(&headers, "zh-CN");
+            return render::error_page_lang(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                lang,
+                crate::i18n::t(lang, "err.read_failed"),
+            );
         }
     }
     let stream = ReaderStream::with_capacity(file.take(len), 64 * 1024);
@@ -889,13 +920,10 @@ fn httpdate(ts: u64) -> String {
 }
 
 /// 健康检查：公开端点上只回答「活着」，内部指标留在后台仪表盘。
-/// 把文章数、缓存命中率、媒体体积暴露给公网没有收益，只有信息收集价值。
-pub async fn health(State(st): State<AppState>) -> Response {
-    let body = serde_json::json!({
-        "status": "ok",
-        "uptime_secs": st.started.elapsed().as_secs(),
-    });
-    let mut res = Response::new(Body::from(body.to_string()));
+/// 把文章数、缓存命中率、媒体体积、运行时长暴露给公网没有收益，
+/// 只有信息收集价值——运行时长还能被用来判断服务何时重启过。
+pub async fn health(State(_st): State<AppState>) -> Response {
+    let mut res = Response::new(Body::from("{\"status\":\"ok\"}"));
     res.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
     res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

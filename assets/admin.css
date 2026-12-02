@@ -1782,3 +1782,25 @@ select {
   font-size: 0.75rem;
   line-height: 1.7;
 }
+
+/* ---------------------- 字段说明 / 字段告警 ---------------------- */
+/* 这两类小字以前完全没有样式，跟输入框挤在一起分不清主次 */
+.field-hint {
+  display: block;
+  margin-top: 2px;
+  color: var(--ink-3);
+  font-size: 0.74rem;
+  line-height: 1.65;
+}
+
+.field-warn {
+  display: block;
+  margin-top: 5px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border-left: 2px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 0.74rem;
+  line-height: 1.6;
+}

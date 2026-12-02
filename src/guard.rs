@@ -422,11 +422,16 @@ impl Shield {
     }
 }
 
-fn too_many(retry_after: u64, message: &str) -> Response {
+fn too_many(retry_after: u64, lang: crate::i18n::Lang) -> Response {
+    let title = crate::i18n::t(lang, "err.rate_title");
+    let message = crate::i18n::t(lang, "err.rate_body").replace("{n}", &retry_after.to_string());
+    // 这一段内联样式是有意为之：限速层在最外层，被拦下的请求不该再额外拉一个 CSS，
+    // 而且本响应的 CSP 是 default-src 'none' + sandbox + style-src 'unsafe-inline'，
+    // 除了这点样式什么都不能执行。
     let body = format!(
-        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+        "<!DOCTYPE html><html lang=\"{code}\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>请求过于频繁</title><style>\
+         <title>{title}</title><style>\
          html{{background:#f1eae0}}body{{margin:0;min-height:100vh;display:grid;place-items:center;\
          font-family:-apple-system,\"PingFang SC\",sans-serif;color:#1c1a16}}\
          main{{text-align:center;padding:48px 28px;border-radius:22px;\
@@ -434,8 +439,8 @@ fn too_many(retry_after: u64, message: &str) -> Response {
          box-shadow:0 24px 60px -32px rgba(48,38,26,.5);backdrop-filter:blur(18px)}}\
          h1{{font-family:Georgia,serif;font-size:2.4rem;margin:0 0 8px;color:#a8491d}}\
          p{{margin:0;color:#4b453b}}em{{font-style:normal;color:#a8491d;font-variant-numeric:tabular-nums}}\
-         </style></head><body><main><h1>慢一点</h1>\
-         <p>{message}，请在 <em>{retry_after}</em> 秒后重试。</p></main></body></html>"
+         </style></head><body><main><h1>{title}</h1><p>{message}</p></main></body></html>",
+        code = lang.code()
     );
     let mut res = Response::new(Body::from(body));
     *res.status_mut() = StatusCode::TOO_MANY_REQUESTS;
@@ -487,7 +492,9 @@ pub async fn shield_middleware(State(st): State<AppState>, req: Request, next: N
             retry_after,
             "请求被限速"
         );
-        return too_many(retry_after, "请求过于频繁");
+        // 只有被拦下时才解析语言，正常请求不受影响
+        let lang = crate::i18n::from_headers(req.headers(), "zh-CN");
+        return too_many(retry_after, lang);
     }
     next.run(req).await
 }

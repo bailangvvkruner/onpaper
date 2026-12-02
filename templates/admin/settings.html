@@ -15,8 +15,18 @@
       <label class="field"><span>{{ t('admin.field.tagline') }}</span><input type="text" name="tagline" value="{{ site.tagline }}"></label>
       <label class="field"><span>{{ t('admin.field.description') }}</span><textarea name="description" rows="2">{{ site.description }}</textarea></label>
       <label class="field"><span>{{ t('admin.field.author') }}</span><input type="text" name="author" value="{{ site.author }}"></label>
-      <label class="field"><span>{{ t('admin.field.footer') }}</span><input type="text" name="footer" value="{{ site.footer }}"></label>
-      <label class="field"><span>{{ t('admin.field.base_url') }}</span><input type="text" name="base_url" value="{{ site.base_url }}" placeholder="https://example.com"></label>
+      <label class="field">
+        <span>{{ t('admin.field.footer') }}</span>
+        <input type="text" name="footer" value="{{ site.footer }}">
+        <small class="field-hint">{{ t('admin.field.footer_hint') }}</small>
+      </label>
+      <label class="field">
+        <span>{{ t('admin.field.base_url') }}</span>
+        <input type="text" name="base_url" value="{{ site.base_url }}" placeholder="https://example.com">
+        <small class="field-hint">{{ t('admin.field.base_url_hint') }}</small>
+        {% if not site.base_url %}<small class="field-warn">{{ t('admin.warn.base_url_missing') }}</small>
+        {% elif base_url_is_ip %}<small class="field-warn">{{ t('admin.warn.base_url_ip') }}</small>{% endif %}
+      </label>
       <label class="field"><span>{{ t('admin.field.per_page') }}</span><input type="number" name="per_page" value="{{ site.per_page }}" min="1" max="50"></label>
       <label class="field"><span>{{ t('admin.field.hero_kicker') }}</span><input type="text" name="hero_kicker" value="{{ site.hero_kicker }}"></label>
       <label class="field"><span>{{ t('admin.field.hero_title') }}</span><input type="text" name="hero_title" value="{{ site.hero_title }}"></label>

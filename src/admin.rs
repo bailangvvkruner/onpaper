@@ -240,7 +240,7 @@ pub async fn login_submit(
     // 超长输入直接拒，不让它进入哈希计算
     if form.username.len() > 64 || form.password.len() > 256 || form.username.trim().is_empty() {
         tracing::warn!(target: "security", %ip, "登录字段格式异常");
-        return login_reject(&st, settings, "用户名或密码不正确", None);
+        return login_reject(&st, settings, &headers, "admin.login.err.bad", None);
     }
 
     // 一、这个来源 / 这个账号还能不能试
@@ -254,13 +254,13 @@ pub async fn login_submit(
             retry_after = secs,
             "登录请求被拦截"
         );
-        return login_reject(&st, settings, "尝试次数过多，请稍后再试", Some(secs));
+        return login_reject(&st, settings, &headers, "admin.login.err.locked", Some(secs));
     }
 
     // 二、Argon2 并发闸门。每次校验 19MB 内存，不限并发就等于送对手一个内存炸弹。
     let Some(_permit) = st.login.permit() else {
         tracing::warn!(target: "security", %ip, "登录并发超限");
-        return login_reject(&st, settings, "登录请求过于密集，请稍后再试", Some(2));
+        return login_reject(&st, settings, &headers, "admin.login.err.busy", Some(2));
     };
 
     let username = form.username.trim().to_string();
@@ -292,7 +292,7 @@ pub async fn login_submit(
             account_failures = user_hits,
             "登录失败"
         );
-        return login_reject(&st, settings, "用户名或密码不正确", None);
+        return login_reject(&st, settings, &headers, "admin.login.err.bad", None);
     }
 
     st.login.success(&key, &form.username);
@@ -324,17 +324,20 @@ pub async fn login_submit(
 fn login_reject(
     st: &AppState,
     settings: &Settings,
-    message: &str,
+    headers: &HeaderMap,
+    message_key: &str,
     retry_after: Option<u64>,
 ) -> Response {
+    // 报错文案跟着访客选的语言走，不能固定按站点默认
+    let lang = crate::i18n::from_headers(headers, &settings.language);
     let mut res = admin_page(
         st,
         "admin/login.html",
         context! {
             site => settings,
             error => true,
-            message => message,
-            lang => crate::i18n::site_default(&settings.language).code(),
+            message => crate::i18n::t(lang, message_key),
+            lang => lang.code(),
         },
     );
     if let Some(secs) = retry_after {
@@ -387,7 +390,7 @@ pub async fn dashboard(
             slug: p.slug.clone(),
             title: p.title.clone(),
             excerpt: p.excerpt.clone(),
-            date_text: util::fmt_date_zh(p.sort_ts()),
+            date_text: util::fmt_date(p.sort_ts(), crate::i18n::current().unwrap_or(crate::i18n::Lang::Zh)),
             date_iso: util::fmt_iso(p.sort_ts()),
             date_short: util::fmt_short(p.sort_ts()),
             minutes: markdown::reading_minutes(&markdown::plain_text(&p.content)),
@@ -703,6 +706,10 @@ pub async fn settings_page(
     let user = auth.username;
     let csrf = csrf_from(&headers);
     let data = st.data.load_full();
+    // 站点地址写成裸 IP 就等于把源站坐标公开（挂 CDN 后还能被直接绕过）
+    let base_url_is_ip = host_of(&data.settings.base_url)
+        .map(|host| host.parse::<std::net::IpAddr>().is_ok())
+        .unwrap_or(false);
     admin_page(
         &st,
         "admin/settings.html",
@@ -713,8 +720,19 @@ pub async fn settings_page(
             active => "settings",
             ok => q.ok.is_some(),
             error => "",
+            base_url_is_ip => base_url_is_ip,
         },
     )
+}
+
+/// 从 `https://host:port/path` 里取出 host（IPv6 的方括号会去掉）
+fn host_of(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map(|(_, tail)| tail).unwrap_or(url);
+    let host_port = rest.split(['/', '?', '#']).next()?;
+    if let Some(stripped) = host_port.strip_prefix('[') {
+        return stripped.split(']').next().map(|h| h.to_string());
+    }
+    Some(host_port.split(':').next()?.to_string())
 }
 
 pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(form): Form<SettingsForm>) -> Response {
@@ -738,6 +756,7 @@ pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(
     settings.hero_title = limited(&form.hero_title, 120);
     settings.per_page = form.per_page.trim().parse::<usize>().unwrap_or(8).clamp(1, 50);
     // 只认这两种，别的一律回到中文
+    let previous_language = settings.language.clone();
     settings.language = match form.language.trim() {
         "en" => "en".to_string(),
         _ => "zh-CN".to_string(),
@@ -749,7 +768,28 @@ pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(
         return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
     }
     st.reload();
-    redirect_with("/admin/settings", "1")
+    let mut res = redirect_with("/admin/settings", "1");
+    // 访客的 Cookie 优先级高于站点默认。站长刚改完默认语言却看不到变化，
+    // 多半是自己以前点过切换、Cookie 还压着——顺手把这次改动同步到自己身上。
+    if previous_language != settings.language {
+        let cookie = if st.cfg.secure {
+            format!(
+                "{}={}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly; Secure",
+                crate::i18n::COOKIE,
+                settings.language
+            )
+        } else {
+            format!(
+                "{}={}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly",
+                crate::i18n::COOKIE,
+                settings.language
+            )
+        };
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            res.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    res
 }
 
 fn sanitize_base_url(raw: &str) -> String {

@@ -567,15 +567,24 @@ pub fn html_response(html: String, cache_control: &'static str) -> Response {
 }
 
 pub fn error_page(status: StatusCode, message: &str) -> Response {
+    error_page_lang(status, crate::i18n::Lang::Zh, message)
+}
+
+/// 错误页也分语言。样式走外置的 /assets/error.css——
+/// 内联 <style> 在 style-src 'self' 的 CSP 下会被拦掉，页面会变成一篇裸文本。
+pub fn error_page_lang(
+    status: StatusCode,
+    lang: crate::i18n::Lang,
+    message: &str,
+) -> Response {
     let body = format!(
-        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>{code}</title>\
+        "<!DOCTYPE html><html lang=\"{lang}\"><head><meta charset=\"utf-8\"><title>{code}</title>\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#faf8f4;color:#1b1a17;\
-         font-family:-apple-system,\"PingFang SC\",sans-serif}}main{{text-align:center;padding:40px}}\
-         h1{{font-family:Georgia,serif;font-size:5rem;margin:0;color:#a4471c;letter-spacing:-.04em}}\
-         p{{color:#565149;margin:12px 0 28px}}a{{color:#a4471c;text-decoration:none;border-bottom:1px solid currentColor}}</style>\
-         </head><body><main><h1>{code}</h1><p>{message}</p><a href=\"/\">返回首页</a></main></body></html>",
+         <link rel=\"stylesheet\" href=\"/assets/error.css\">\
+         </head><body><main><h1>{code}</h1><p>{message}</p><a href=\"/\">{home}</a></main></body></html>",
+        lang = lang.code(),
         code = status.as_u16(),
+        home = crate::i18n::t(lang, "notfound.home"),
         // 消息即便当前全是常量也做一次转义：这条路径以后难免会带上动态内容
         message = escape_html(message)
     );

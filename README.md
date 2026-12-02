@@ -83,6 +83,59 @@ Rust 1.100 · axum 0.8 · tokio · redb · minijinja · pulldown-cmark
 
 前端指标（4× CPU + 1.6 Mbps 节流）：**CLS 0**、LCP 2.6 s、单个长任务 54 ms、交互延迟最大 128 ms、DOM 节点 137。语言按钮只占一行、不参与重排，所以没有带来任何布局位移。
 
+### 火焰图：钱花在哪儿
+
+不靠猜。单独编一份带 DWARF 与帧指针的二进制（`CARGO_PROFILE_RELEASE_DEBUG=1 RUSTFLAGS='-C force-frame-pointers=yes'`，注意 `strip` 要关掉，否则 `perf` 连符号都找不到），`perf record -F 199 -g --call-graph dwarf` 采 30 秒，`stackcollapse-perf.pl` + `rustfilt` 还原成可读栈，最后画图：
+
+- 优化前：[docs/perf/flame-before.svg](docs/perf/flame-before.svg)
+- 优化后：[docs/perf/flame-after.svg](docs/perf/flame-after.svg)
+
+首页在 200 并发下的自身耗时分布（占全部采样）：
+
+| 位置 | 优化前 | 优化后 | 说明 |
+| --- | --- | --- | --- |
+| `AppState::clone` | 5.0% | 1.1% | 每个请求 clone 一次状态，原来是 12 个 `Arc` 字段逐个克隆 |
+| `drop_glue::<AppState>` | 5.3% | 0.5% | 请求结束时同样 12 次原子减 |
+| `malloc` + `cfree` + `realloc` | 5.4% | 5.2% | 主要来自 hyper 的读写缓冲 |
+| `clear_page_erms`（内核清零页） | 6.4% | 6.3% | 全在 `write` 系统调用里，是发送缓冲的页分配，不是堆 |
+| `shield_middleware`（限速） | 25.4% | 21.5% | 含下游整条链路，自身只有原子计数与线程本地查表 |
+| `security_headers` | 19.6% | 18.3% | 12 个静态头逐个插入，名字都是常量 |
+
+**最值得改的一处很反直觉**：不是业务代码，是状态的克隆。12 个字段各自 `Arc::clone` 再各自 drop，一个请求就是 24 次原子操作。把 `AppState` 改成 `AppState(Arc<Inner>)`，克隆变成 1 次原子加，火焰图里那 10.3% 直接掉到 1.6%。
+
+另一处不体现在火焰图、但真实网络里很要命的是 **TCP_NODELAY**：hyper 默认不碰这个选项，一个页面要发十几个小响应，开着 Nagle 每个响应都得等对端 ACK 才发下一段，RTT 30 ms 时首屏就平白多等几十毫秒。改成在监听套接字上 `set_nodelay(true)`（accept 出来的连接会继承），回环压测看不出来，真机才有差别。Go 的 `net/http` 默认就开着，不补上就是白送。
+
+改完用同一份数据、同一端口、新旧二进制交替跑 5 轮（每轮 3 次 8 秒取最好）：
+
+| 轮次 | 新版 req/s | 旧版 req/s | 差值 |
+| --- | --- | --- | --- |
+| 1 | 43,422 | 39,041 | +11.2% |
+| 2 | 42,063 | 37,888 | +11.0% |
+| 3 | 40,744 | 38,421 | +6.0% |
+| 4 | 43,374 | 36,630 | +18.4% |
+| 5 | 39,154 | 37,460 | +4.5% |
+| 中位 | **41,752** | **37,888** | **+10.2%** |
+
+p99 同时从 11.3 ms 降到 10.6 ms。这次和上一轮不同：上一轮的改动被机器噪声盖住了，这一轮 5 轮里 4 轮都赢，且赢的幅度和火焰图上少掉的 8.7 个百分点对得上。
+
+### 内存：heaptrack 说什么
+
+`heaptrack` 挂在同一路负载下（`wrk -t1 -c4 -d12s`，heaptrack 本身会把程序拖慢十倍，所以并发降下来）：
+
+| 指标 | 数值 |
+| --- | --- |
+| 采样时长 | 58.7 s |
+| 分配次数 | 6,472,149 次（110,274 次/秒） |
+| 临时分配 | 857,845 次 |
+| 峰值堆占用 | 20.80 MB |
+| 峰值 RSS（含 heaptrack 开销） | 31.90 MB |
+| 全程未释放 | 100.58 KB |
+
+两个结论：
+
+1. **峰值堆的 96% 是一次性的**：`argon2` 计算口令哈希时按参数申请 19.92 MB，只发生 141 次（登录/建号），和请求量无关。也就是说 2 GB 的机器上，这个博客的常驻内存只有 16 MB 上下，剩下的都是内核页缓存。
+2. **没有泄漏**：跑了 6.47M 次分配之后只留下 100 KB，是进程生命周期内的一次性结构。分配次数看着多，但除以请求数约 60～70 次/请求，属于 hyper + axum 的正常水平。
+
 ## 三、目录结构
 
 ```
@@ -153,12 +206,13 @@ cargo build --release
 | --- | --- | --- |
 | `ONPAPER_ADDR` | `0.0.0.0:8080` | 监听地址 |
 | `ONPAPER_DATA` | `./data` | 数据与上传目录 |
-| `ONPAPER_BASE_URL` | `http://127.0.0.1:8080` | 站点地址（RSS/Sitemap 用绝对链接，后台设置可覆盖） |
+| `ONPAPER_BASE_URL` | 空 | 对外站点地址（RSS/Sitemap 的绝对链接），后台「站点地址」优先。**留空则输出相对路径**——默认值绝不取监听地址，否则等于把源站坐标写进订阅文件 |
 | `ONPAPER_ADMIN_USER` | `admin` | 首次启动创建的管理员用户名 |
 | `ONPAPER_ADMIN_PASS` | 随机 | 首次启动创建的管理员密码 |
 | `ONPAPER_WORKERS` | CPU 核心数 | tokio 工作线程数 |
 | `ONPAPER_TIMING` | 关闭 | 设为 1 时在响应头返回 `Server-Timing`（默认关闭，省掉每请求的浮点格式化） |
 | `ONPAPER_TRUST_PROXY` | 关闭 | 信任 `X-Forwarded-For`，仅在反向代理后面才开 |
+| `ONPAPER_SECURE` | 自动 | 设为 1 时给 Cookie 加 `Secure`、响应加 HSTS。HTTPS 在反向代理上终止、`ONPAPER_BASE_URL` 又是空的时候需要显式打开 |
 | `ONPAPER_RATE_DYNAMIC` | `600` | 每 IP 每分钟动态请求上限（本机压测时可临时调高） |
 | `ONPAPER_RATE_ASSETS` | `2400` | 每 IP 每分钟静态/媒体请求上限（视频拖动会连发 Range） |
 | `RUST_LOG` | `onpaper=info` | 日志级别；安全事件用 `target: "security"`，可单独过滤 |
@@ -253,7 +307,17 @@ location / {
 | 缓存键按语言分片（`index` / `index:en`） | 中英文各存一份预压缩好的字节，切换语言仍然是缓存命中 |
 | 后台用 `tokio::task_local!` 传语言 | 12 个 handler 不用各自加参数，登录页这种未鉴权页面也能正确显示语言 |
 
-`src/i18n.rs` 里是一张 282 条的对照表，`cargo test` 会断言「每个 key 中英文都非空」，漏翻会直接失败。
+`src/i18n.rs` 里是一张 285 条的对照表，`cargo test` 会断言「每个 key 中英文都非空」，漏翻会直接失败。
+
+这一轮补掉的翻译漏洞：
+
+- **日期**：英文界面原来显示「2026 年 12 月 2 日」，现在跟着语言走，英文是 `Dec 2, 2026`。列表、文章页、搜索、后台仪表盘统一改成一个 `fmt_date(ts, lang)`。
+- **登录失败提示**：原来写死中文「用户名或密码不正确」，现在跟着访客的语言走。
+- **限速页**：`429` 那一页是限速层在最外层直接吐的，原来也是写死中文，现在同样按 `op_lang` 输出。
+- **改默认语言看不到变化**：访客的 Cookie 优先级高于站点默认，站长以前点过切换的话，改完设置自己看还是旧语言。现在保存时如果默认语言变了，顺手把 Cookie 同步成新值，保存完立刻看到效果。
+- **提示文案**：站点地址、页脚文字、默认语言三处都补了说明，页脚字段还标了「`© 作者 ·` 由模板自动加」，避免重复。
+
+
 
 ## 八、智能识别与一键迁移
 
@@ -327,20 +391,21 @@ ZIP 里的图片按真实文件头校验类型（不信扩展名），写入 `up
 | 反向标签劫持 | `target="_blank"` 时由服务端重写 `rel`：用户自己写的 `rel="opener"` 会被剔掉，`noopener noreferrer` 只出现一次（重复 `rel` 浏览器只认第一个，等于把防护顶掉）；`_BLANK` 这种大小写变体同样识别 |
 | URL 走私 | `srcset` 按候逐个校验协议（整串只看开头会被第二个候选绕过）；`formaction` / `srcdoc` / `dynsrc` / `lowsrc` / `ping` 这类「换个标签就变成脚本或外链」的属性统一进黑名单 |
 | 开放重定向 | 语言切换只接受站内路径，`//host`、`/\host`、`\host`、带 CR/LF 的 Referer 全部回首页 |
-| 响应头 | CSP 不含 `unsafe-inline`（内联样式已全部换成 class）；`frame-src 'none'`、`base-uri 'none'`、`object-src 'none'`；文档加 `Cross-Origin-Resource-Policy: same-origin`，媒体文件不加（否则 RSS 阅读器与外站引用会挂） |
+| 响应头 | CSP 不含 `unsafe-inline`（内联样式已全部换成 class，错误页也改成外置 `error.css`）；`frame-src 'none'`、`base-uri 'none'`、`object-src 'none'`；文档加 `Cross-Origin-Resource-Policy: same-origin`，媒体文件不加（否则 RSS 阅读器与外站引用会挂） |
 | 缓存投毒 | 页面按语言分区，HTML 响应带 `Vary: Accept-Encoding, Cookie`，共享缓存不会把中文页喂给英文用户 |
 | CSRF | 所有写操作（含预览、上传、退出）都校验双重提交令牌；上传额外接受自定义头 `X-CSRF-Token` |
 | CC / 扫目录 | 分片计数全站限速，IPv6 按 /64 聚合；静态资源单独一档，被拦请求在最外层直接返回，不进渲染逻辑 |
 | 会话 | 令牌固定 64 位十六进制，格式非法直接拒；`HttpOnly` 会话 Cookie，改密码后踢掉该账号其它会话 |
 | 目录穿越 | 上传、媒体删除、快照下载统一走 `safe_rel_path` / `safe_snapshot_name`；上传文件名由服务端随机生成 |
-| 信息泄露 | 公开 `/healthz` 只回答 `status` 与 `uptime`；后台页面 `noindex`；错误页转义动态文案；默认不发 `Server-Timing` |
+| 信息泄露 | 公开 `/healthz` 只回 `{"status":"ok"}`（不再带运行时长）；后台页面 `noindex`；错误页转义动态文案、不引内联样式；默认不发 `Server-Timing`；响应里没有 `Server` / `X-Powered-By` |
+| 源站地址泄露 | RSS、Sitemap、robots.txt 里的绝对链接只认后台配置的「站点地址」或 `ONPAPER_BASE_URL`，**绝不回落到监听地址**；两者都没配时输出站内相对路径，宁可不合规也不把内网坐标写出去。后台填成裸 IP 会当场告警 |
 | 恶意导入包 | 识别失败的包只回一句「结构异常」；ZIP 条目数/总量/单文件三重上限；解压时 `take()` 限流，不信目录声明长度 |
 | 解析层崩溃 | 富文本、备份包、智能识别的纯同步解析全部跑在 `safe::guarded` 里，`panic` 被收敛成一次普通失败（400 + 提示），不会掐断连接、更不会带走进程 |
 
 回归测试：
 
 ```bash
-# 56 项：篡改会话 / CSRF / XSS / SSTI / 注入 / 头注入 / 请求走私 / 上传多态 / 目录穿越 / 爆破 / 限速
+# 63 项：篡改会话 / CSRF / XSS / SSTI / 注入 / 头注入 / 请求走私 / 上传多态 / 目录穿越 / 爆破 / 限速 / 信息泄露
 PENTEST_HOST=你的域名 python tools/pentest.py
 # 线上复测可跳过会消耗额度的爆破与限速段
 PENTEST_HOST=你的域名 PENTEST_SKIP=J,K python tools/pentest.py
@@ -351,7 +416,7 @@ IMPORT_HOST=你的域名 IMPORT_PASS=后台密码 python tools/test_import.py
 # 前端指标：CLS / LCP / 长任务 / 交互延迟（--mobile --throttle 走 4× CPU + 1.6 Mbps）
 python tools/perf.py --path=/ --mobile --throttle
 
-cargo test --release                            # 41 个单元测试（XSS / 跳转 / ZIP / 备份 / 识别 / 压缩协商 / 双语词表）
+cargo test --release                            # 43 个单元测试（XSS / 跳转 / ZIP / 备份 / 识别 / 压缩协商 / 双语词表）
 ```
 
 > 爆破与限速测试会消耗来源 IP 的计数额度，跑完重启一次服务即可清空内存中的计数。

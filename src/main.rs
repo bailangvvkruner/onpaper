@@ -47,8 +47,13 @@ pub struct Config {
     pub timing: bool,
 }
 
+/// 全局状态。外面只包一层 `Arc`：每个请求都要 clone 一次状态，
+/// 12 个 `Arc` 字段逐个 clone/drop 就是 24 次原子操作，
+/// 火焰图里这一项占了 10%——包成单层之后只剩 1 次。
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppState(Arc<Inner>);
+
+pub struct Inner {
     pub cfg: Arc<Config>,
     pub store: Arc<store::Store>,
     pub data: Arc<ArcSwap<SiteData>>,
@@ -61,6 +66,14 @@ pub struct AppState {
     pub shield: Arc<guard::Shield>,
     pub views: Arc<views::ViewCounter>,
     pub started: Instant,
+}
+
+impl std::ops::Deref for AppState {
+    type Target = Inner;
+    #[inline]
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
 }
 
 impl AppState {
@@ -80,14 +93,20 @@ impl AppState {
         }
     }
 
+    /// 对外的站点基地址。**绝不回落到监听地址**——监听地址常常是
+    /// `127.0.0.1:8080` 或内网端口，写进 RSS / Sitemap 就等于把源站
+    /// 的内网坐标公开（挂 CDN 之后更是直接被绕过）。
+    ///
+    /// 优先级：后台「站点地址」→ 环境变量 ONPAPER_BASE_URL → 空。
+    /// 为空时 RSS / Sitemap 一律输出站内相对路径，宁可少一点绝对链接，
+    /// 也不把服务器信息带出去。
     pub fn base_url(&self) -> String {
         let data = self.data.load();
-        let configured = data.settings.base_url.trim();
-        if configured.is_empty() {
-            self.cfg.base_url.clone()
-        } else {
-            configured.trim_end_matches('/').to_string()
+        let configured = data.settings.base_url.trim().trim_end_matches('/');
+        if !configured.is_empty() {
+            return configured.to_string();
         }
+        self.cfg.base_url.trim().trim_end_matches('/').to_string()
     }
 }
 
@@ -144,7 +163,8 @@ async fn run() -> anyhow::Result<()> {
     std::fs::create_dir_all(&data_dir)?;
 
     let addr: SocketAddr = env_or("ONPAPER_ADDR", "0.0.0.0:8080").parse()?;
-    let base_url = env_or("ONPAPER_BASE_URL", "http://127.0.0.1:8080");
+    // 默认留空：监听地址不等于对外地址，拿它拼绝对链接会把源站坐标写进 RSS
+    let base_url = env_or("ONPAPER_BASE_URL", "");
     let admin_user = env_or("ONPAPER_ADMIN_USER", "admin");
     let admin_pass = std::env::var("ONPAPER_ADMIN_PASS").ok();
 
@@ -190,9 +210,10 @@ async fn run() -> anyhow::Result<()> {
 
     let assets = render::Assets::load(&assets_dir)?;
     let media_index = Arc::new(media::MediaIndex::load(&data_dir));
-    let secure = base_url.starts_with("https://");
+    // HTTPS 也可能由反向代理终止，此时 base_url 为空也要能给 Cookie 加 Secure
+    let secure = env_flag("ONPAPER_SECURE") || base_url.starts_with("https://");
 
-    let state = AppState {
+    let state = AppState(Arc::new(Inner {
         cfg: Arc::new(Config {
             addr,
             data_dir: data_dir.clone(),
@@ -217,7 +238,7 @@ async fn run() -> anyhow::Result<()> {
         ),
         views: Arc::new(views::ViewCounter::new()),
         started: Instant::now(),
-    };
+    }));
 
     // 后台任务：每小时清理过期会话 + 登录失败计数
     {
@@ -332,7 +353,19 @@ async fn run() -> anyhow::Result<()> {
         .layer(middleware::from_fn_with_state(state.clone(), guard::shield_middleware))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    // 监听套接字上设 TCP_NODELAY，accept 出来的每条连接都会继承。
+    // 一个页面要发十几个小响应，开着 Nagle 每个都得等对端 ACK 才发下一段——
+    // 回环上感觉不到，真实网络 RTT 30ms 时首屏会平白多等好几十毫秒。
+    // Go 的 net/http 默认就开，这里补上。
+    let sock = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    sock.set_reuseaddr(true)?;
+    sock.set_nodelay(true)?;
+    sock.bind(addr)?;
+    let listener = sock.listen(1024)?;
 
     tracing::info!("──────────────────────────────────────────");
     tracing::info!("  纸上 · OnPaper 已启动");
