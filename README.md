@@ -30,7 +30,7 @@ Rust 1.100 · axum 0.8 · tokio · redb · minijinja · pulldown-cmark
 类似 Halo 的自托管博客：前台展示 + 后台写作，但不带插件市场、不带主题系统、不带工作流引擎。
 
 **前台**：首页分页、文章页（目录/上下篇/阅读进度）、标签页、归档、搜索、独立页面、RSS、Sitemap、robots.txt、404、中英双语切换
-**后台**：登录（argon2id + 会话 Cookie）、仪表盘、文章增删改、草稿、独立页面、标签、图片上传、站点设置、改密码、**粘贴即排版**、**旧站一键迁移**（Hugo / Halo / Hexo / Jekyll / Ghost / WordPress / RSS）、中英双语界面
+**后台**：登录（argon2id + 会话 Cookie）、仪表盘、文章增删改、草稿、独立页面、标签、图片上传、站点设置、改密码、**粘贴即排版**、**旧站一键迁移**（Kite / Hugo / Halo / Hexo / Jekyll / Ghost / WordPress / RSS，只搬内容不搬凭据）、中英双语界面
 
 ## 二、性能是怎么做到的
 
@@ -102,7 +102,7 @@ src/
   media.rs      文件头嗅探、图片尺寸探测、懒加载增强
   markdown.rs   Markdown 渲染 + 目录 + 摘要 + 阅读时长
   smart.rs      智能识别：富文本/纯文本 → Markdown，标题摘要标签推断，内联图抽取
-  importer.rs   Hugo / Halo / Hexo / Jekyll / Ghost / WordPress / RSS 一键迁移
+  importer.rs   Kite / Hugo / Halo / Hexo / Jekyll / Ghost / WordPress / RSS 一键迁移
   safe.rs       不可信输入的兜底边界（解析 panic 收敛成一次失败）
   seed.rs       首次启动的演示文章
   util.rs       时间与体积格式化
@@ -279,6 +279,7 @@ location / {
 
 | 平台 | 判定依据 | 备注 |
 | --- | --- | --- |
+| Kite | ZIP 内有 `kite.yaml` / `kite.yml` | 读 `content/**/*.md` 的 YAML frontmatter；`content/pages/` 进独立页面；`status: scheduled` 落成草稿；同目录图片（page bundle）自动展开引用；`kite.yaml` 的 `site.title` / `description` / `language` 一并带过来 |
 | Hugo | ZIP 内有 `config.toml` / `hugo.toml` / `content/` | TOML frontmatter（`+++`），短代码剥离 |
 | Halo | `site.json` 或 `posts/` 目录；JSON 备份的 `posts` 数组 | 兼容 `originalContent` 与草稿状态 |
 | Hexo | `source/_posts/` | YAML frontmatter，`<!-- more -->` 之前作摘要 |
@@ -287,6 +288,14 @@ location / {
 | WordPress | WXR 的 `wp:post_type` | 跳过 `attachment` / `nav_menu_item` / `revision`，CDATA 正文转 Markdown |
 | RSS / Atom | `<item>` / `<entry>` | `link href` 与 `<category>` 都读 |
 | 本机 | `backup.rs` 导出的全量 JSON | 原样往返 |
+
+`tags` 与 `categories` 会合并进标签（Kite、Hugo 都分两个字段写，只取其一等于丢一半信息）。
+
+### 只搬内容，不搬凭据
+
+备份包里跟内容无关的东西一律不读：Kite 的 `.kite/secrets/account.json`（用户名 + 口令摘要）、`.git/config` 里带 token 的远程地址、`id_rsa` / `*.pem` / `*.key` 私钥、`wp-config.php` 里的数据库口令、`.env` 系列。导入完成后会在提示里写「已跳过 N 个凭据 / 私钥文件」，新站的账号仍然要在新站单独设置。
+
+过滤在 `importer::is_secret_path`，对所有格式生效（不只 Kite）：`/.git/`、`/.kite/secrets/`、`/.ssh/`、`/.gnupg/`、`/.aws/`、`/.kube/`、`/.docker/`、`/secrets/` 这些目录，`.env*`、`id_*`、`credentials*`、`wp-config.php`、`*.pem`、`*.key`、`*.p12`、`*.pfx`、`*.kdbx` 这些文件名，命中即跳过，连内存都不进。
 
 frontmatter 解析是共享底座（`backup::split_frontmatter`）：YAML 的 `|` `>` 多行、`- ` 列表、TOML 的 `=` 与行内 `#` 注释、`publishDate` / `lastmod` / `permalink` / `uri` 这些别名字段都照顾到了。
 
@@ -336,7 +345,7 @@ PENTEST_HOST=你的域名 python tools/pentest.py
 # 线上复测可跳过会消耗额度的爆破与限速段
 PENTEST_HOST=你的域名 PENTEST_SKIP=J,K python tools/pentest.py
 
-# 40 项：Hugo / Halo / Hexo / Ghost / WordPress / RSS 导入 + ZIP 穿越 + 智能粘贴
+# 48 项：Kite / Hugo / Halo / Hexo / Ghost / WordPress / RSS 导入 + ZIP 穿越 + 智能粘贴
 IMPORT_HOST=你的域名 IMPORT_PASS=后台密码 python tools/test_import.py
 
 # 前端指标：CLS / LCP / 长任务 / 交互延迟（--mobile --throttle 走 4× CPU + 1.6 Mbps）

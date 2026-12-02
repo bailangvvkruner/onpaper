@@ -10,6 +10,7 @@
   - WordPress WXR（CDATA + script 载荷）导入
   - Ghost JSON 导入
   - Hexo ZIP（YAML frontmatter + <!-- more -->）导入
+  - Kite 项目备份 ZIP（kite.yaml + content/，含凭据与私钥跳过）
   - ZIP 目录穿越（../../evil.png）
   - 智能粘贴：富文本 / 内联 base64 图片 / 纯文本
   - 导入后的页面、媒体、草稿可见性
@@ -285,6 +286,73 @@ tags:
     check("Hexo 由文件名生成 slug", st == 200, st)
     check("Hexo more 之后正文保留", "这是正文之后的内容" in body)
     check("Hexo 标签识别", "Hexo" in body and "迁移" in body)
+
+    # ---------- E2. Kite 项目备份 ----------
+    print("== E2. Kite 项目备份 ==")
+    kite_yaml = """site:
+  title: Kite 测试站
+  description: 从 Kite 搬来的站点
+  baseURL: https://example.com/
+  language: zh-CN
+build:
+  pageSize: 5
+"""
+    kite_post = """---
+id: 01J8KQ2P3R4S5T6V7W8X9YZ101
+title: Kite 文章
+slug: kite-hello
+status: published
+published_at: 2026-05-12T09:00:00Z
+tags: [Kite]
+categories: [迁移]
+description: 从 Kite 搬来的一篇
+---
+
+正文。
+
+![图](pic.png)
+"""
+    kite_page = """---
+title: Kite 关于
+slug: kite-about
+status: published
+---
+
+这是一个独立页面。
+"""
+    kite_draft = """---
+title: Kite 草稿
+slug: kite-secret-draft
+status: draft
+---
+
+还没写完。
+"""
+    kite_zip = make_zip({
+        "blog/kite.yaml": kite_yaml.encode(),
+        "blog/content/posts/kite-hello/index.md": kite_post.encode(),
+        "blog/content/posts/kite-hello/pic.png": PNG,
+        "blog/content/pages/kite-about.md": kite_page.encode(),
+        "blog/content/posts/kite-secret-draft.md": kite_draft.encode(),
+        "blog/.kite/secrets/account.json": b'{"username":"admin","password_hash":"$argon2id$KITEMARKER"}',
+        "blog/.git/config": b'[remote "origin"]\n\turl = https://ghp_KITETOKEN@github.com/a/b\n',
+        "blog/id_rsa": b"-----BEGIN OPENSSH PRIVATE KEY-----\nKITEKEY\n-----\n",
+    })
+    st, loc, _ = upload(jar, "kite.zip", kite_zip)
+    detail = urllib.parse.unquote(loc)
+    check("Kite 备份导入成功", st in (302, 303) and "source=Kite" in detail, detail)
+    check("Kite 凭据被跳过", "凭据" in detail and "跳过" in detail, detail)
+    st, _, body, _ = load_page("/post/kite-hello")
+    page = body.decode("utf-8", "replace")
+    check("Kite 文章可访问", st == 200, st)
+    check("Kite 标签与分类合并", "Kite" in page and "迁移" in page)
+    check("Kite 同目录图片已重写", "/uploads/import-" in page)
+    st, _, _, _ = load_page("/p/kite-about")
+    check("Kite 独立页面进 pages", st == 200, st)
+    st, _, _, _ = load_page("/post/kite-secret-draft")
+    check("Kite 草稿不对外", st == 404, st)
+    st, _, body, _ = load_page("/")
+    check("Kite 站点标题已带过来", "Kite 测试站" in body.decode("utf-8", "replace"))
 
     # ---------- F. ZIP 目录穿越 ----------
     print("== F. ZIP 目录穿越 ==")

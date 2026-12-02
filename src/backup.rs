@@ -437,12 +437,21 @@ pub fn from_markdown_opts(text: &str, filename: &str, filename_title: bool) -> R
         .and_then(parse_date)
         .unwrap_or(date);
 
-    let tags_raw = get(&["tags", "categories", "category", "keywords"]).unwrap_or("");
-    let tags = crate::store::parse_tags(&tags_raw.replace(['[', ']', '"'], ""));
+    // 标签与分类合并：Kite、Hugo 都把两者分开写，这边只有一个「标签」维度，
+    // 只取第一个字段等于丢一半信息
+    let tags_raw = ["tags", "categories", "category", "keywords"]
+        .iter()
+        .filter_map(|key| meta.get(&[*key]))
+        .collect::<Vec<_>>()
+        .join(", ")
+        .replace(['[', ']', '"'], "");
+    let tags = crate::store::parse_tags(&tags_raw);
 
     let status_raw = get(&["status", "draft", "published"]).unwrap_or("");
     let status = match status_raw.trim().to_ascii_lowercase().as_str() {
-        "draft" | "true" | "hidden" | "private" | "unpublished" | "0" => STATUS_DRAFT,
+        // scheduled 是「到点自动发」，搬过来时没有调度器，落成草稿最稳妥：
+        // 直接当已发布会让未来时间的文章立刻出现在首页
+        "draft" | "true" | "hidden" | "private" | "unpublished" | "scheduled" | "0" => STATUS_DRAFT,
         _ => STATUS_PUBLISHED,
     };
     let kind = match get(&["kind", "layout", "type"]).unwrap_or("").trim().to_ascii_lowercase().as_str() {

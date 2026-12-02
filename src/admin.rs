@@ -1463,6 +1463,11 @@ pub async fn backup_import(
 
     let mut warnings = bundle.warnings;
     warnings.extend(media_warnings);
+    // 站点信息（Kite 的 kite.yaml 之类）只带标题 / 描述 / 语言，其余设置不动
+    let meta = bundle.meta.take();
+    if meta.is_some() {
+        warnings.push("站点标题 / 描述 / 语言已按备份更新，可在设置里改回".to_string());
+    }
     let warning_count = warnings.len();
     let source = bundle.source.clone();
 
@@ -1481,6 +1486,21 @@ pub async fn backup_import(
     };
     match backup::apply(&st.store, &data, imported, replace) {
         Ok(outcome) => {
+            if let Some(meta) = meta {
+                let mut site = data.settings.clone();
+                if let Some(value) = meta.title {
+                    site.title = value;
+                }
+                if let Some(value) = meta.description {
+                    site.description = value;
+                }
+                if let Some(value) = meta.language {
+                    site.language = value;
+                }
+                if let Err(err) = st.store.save_settings(&site) {
+                    tracing::warn!("导入站点信息失败: {err:#}");
+                }
+            }
             st.reload();
             let mode = if replace { "覆盖" } else { "合并" };
             let detail = format!(

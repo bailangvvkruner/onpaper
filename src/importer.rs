@@ -2,6 +2,7 @@
 //!
 //! 支持：
 //! - 纸上自己的 JSON / Markdown ZIP
+//! - Kite 项目目录的 ZIP（`kite.yaml` + `content/**/*.md`）
 //! - Halo 1.x JSON、Halo 2.x 导出包
 //! - Hugo（`content/**/*.md`，YAML 或 TOML frontmatter）
 //! - Hexo（`source/_posts/*.md`）、Jekyll（`_posts/*.md`）
@@ -37,8 +38,18 @@ pub struct Bundle {
     pub source: String,
     pub posts: Vec<Post>,
     pub settings: Option<Settings>,
+    /// 站点信息（标题 / 描述 / 语言）。只带这三个字段，其余设置沿用现有值，
+    /// 免得一次导入把每页篇数、主题这些本地偏好也冲掉。
+    pub meta: Option<SiteMeta>,
     pub warnings: Vec<String>,
     pub media: Vec<MediaFile>,
+}
+
+#[derive(Default, Clone)]
+pub struct SiteMeta {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub language: Option<String>,
 }
 
 impl Bundle {
@@ -47,6 +58,7 @@ impl Bundle {
             source: source.to_string(),
             posts: Vec::new(),
             settings: None,
+            meta: None,
             warnings: Vec::new(),
             media: Vec::new(),
         }
@@ -56,6 +68,63 @@ impl Bundle {
 const MAX_MEDIA_FILE: usize = 20 * 1024 * 1024;
 const MAX_MEDIA_TOTAL: usize = 150 * 1024 * 1024;
 const MAX_MEDIA_COUNT: usize = 300;
+
+/* --------------------------- 凭据过滤 --------------------------- */
+
+/// 备份包里夹带的凭据与私钥，一律不读进内存。
+///
+/// 换站的包里常有一堆跟内容无关的东西：Kite 把管理员的用户名与口令摘要放在
+/// `.kite/secrets/account.json`，WordPress 的 `wp-config.php` 里有数据库口令，
+/// Git 仓库的 `.git/config` 里可能存着带 token 的远程地址。这些既不是文章，
+/// 也不该跟着搬家 —— 迁移只搬内容，账号在新站重建。
+fn is_secret_path(raw: &str) -> bool {
+    let lower = raw.replace('\\', "/").to_ascii_lowercase();
+    // 前后各补一个分隔符，首段目录也能被 contains 命中
+    let probe = format!("/{lower}");
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+
+    const DIRS: [&str; 9] = [
+        "/.git/",
+        "/.kite/secrets/",
+        "/.ssh/",
+        "/.gnupg/",
+        "/.aws/",
+        "/.kube/",
+        "/.docker/",
+        "/secrets/",
+        "/credentials/",
+    ];
+    if DIRS.iter().any(|dir| probe.contains(dir)) {
+        return true;
+    }
+
+    const NAMES: [&str; 15] = [
+        ".env",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".htpasswd",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "credentials",
+        "credentials.json",
+        "wp-config.php",
+        "auth.json",
+        "tokens.json",
+        "service-account.json",
+    ];
+    if NAMES.contains(&base) || base.starts_with(".env.") {
+        return true;
+    }
+
+    // 私钥与证书容器
+    const EXTS: [&str; 8] = ["pem", "key", "p12", "pfx", "jks", "keystore", "kdbx", "ppk"];
+    base.rsplit_once('.')
+        .map(|(_, ext)| EXTS.contains(&ext))
+        .unwrap_or(false)
+}
 
 /* ----------------------------- 入口 ----------------------------- */
 
@@ -92,7 +161,9 @@ pub fn import_bytes(filename: &str, bytes: &[u8]) -> Result<Bundle> {
 fn import_zip(bytes: &[u8]) -> Result<Bundle> {
     let files = archive::zip_read(bytes)?;
     let names: Vec<String> = files.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
-    let source = if names.iter().any(|n| n.ends_with("config.toml") || n.ends_with("hugo.toml") || n.ends_with("config.yaml")) {
+    let source = if names.iter().any(|n| n.ends_with("kite.yaml") || n.ends_with("kite.yml")) {
+        "Kite"
+    } else if names.iter().any(|n| n.ends_with("config.toml") || n.ends_with("hugo.toml") || n.ends_with("config.yaml")) {
         "Hugo"
     } else if names.iter().any(|n| n.contains("source/_posts/")) {
         "Hexo"
@@ -109,9 +180,34 @@ fn import_zip(bytes: &[u8]) -> Result<Bundle> {
     let mut bundle = Bundle::new(source);
     let mut total_media = 0usize;
     let mut media_count = 0usize;
+    let mut secrets = 0usize;
+
+    // Kite 的项目备份：kite.yaml 记站点信息，图片常和文章同目录（page bundle）
+    let mut siblings: HashMap<String, Vec<String>> = HashMap::new();
+    if source == "Kite" {
+        for (key, content) in &files {
+            let lower = key.to_ascii_lowercase();
+            if is_secret_path(&lower) {
+                continue;
+            }
+            if lower.ends_with("kite.yaml") || lower.ends_with("kite.yml") {
+                if let Some(meta) = parse_kite_site(&String::from_utf8_lossy(content)) {
+                    bundle.meta = Some(meta);
+                }
+            } else if is_image_key(&lower) {
+                let (dir, name) = lower.rsplit_once('/').unwrap_or(("", lower.as_str()));
+                siblings.entry(dir.to_string()).or_default().push(name.to_string());
+            }
+        }
+    }
 
     for (key, content) in &files {
         let lower = key.to_ascii_lowercase();
+        // 凭据一律不读：账号、口令摘要、私钥、CI token 都不属于内容
+        if is_secret_path(&lower) {
+            secrets += 1;
+            continue;
+        }
         if lower.ends_with("site.json") {
             if let Ok(settings) = serde_json::from_slice::<Settings>(content) {
                 bundle.settings = Some(settings);
@@ -122,9 +218,20 @@ fn import_zip(bytes: &[u8]) -> Result<Bundle> {
             if !should_import_md(key, content) {
                 continue;
             }
-            let text = String::from_utf8_lossy(content);
-            match backup::from_markdown(&text, key) {
+            let raw = String::from_utf8_lossy(content);
+            let expanded;
+            let text: &str = if source == "Kite" && !siblings.is_empty() {
+                expanded = expand_bundle_refs(&raw, key, &siblings);
+                &expanded
+            } else {
+                &raw
+            };
+            match backup::from_markdown(text, key) {
                 Ok(mut post) => {
+                    // content/pages/ 是独立页面，不该混进文章列表
+                    if source == "Kite" && is_kite_page(key) {
+                        post.kind = KIND_PAGE.to_string();
+                    }
                     if prepare_post(&mut post, key) {
                         bundle.posts.push(post);
                     }
@@ -135,6 +242,10 @@ fn import_zip(bytes: &[u8]) -> Result<Bundle> {
         }
         // 媒体文件
         if lower.contains("node_modules/") || lower.contains(".git/") || lower.contains("themes/") {
+            continue;
+        }
+        // 项目备份里的 public/ 是上一次构建的产物，图片会和源文件重复
+        if source == "Kite" && lower.contains("public/") {
             continue;
         }
         if media_count >= MAX_MEDIA_COUNT || content.len() > MAX_MEDIA_FILE {
@@ -159,10 +270,105 @@ fn import_zip(bytes: &[u8]) -> Result<Bundle> {
         }
     }
 
+    if secrets > 0 {
+        bundle.warnings.push(format!(
+            "已跳过 {secrets} 个凭据 / 私钥文件：账号、口令与密钥不随内容迁移"
+        ));
+    }
     if bundle.posts.is_empty() {
-        return Err(anyhow!("压缩包里没有找到可导入的文章"));
+        return Err(anyhow!(if source == "Kite" {
+            "这个压缩包里没有 Kite 的文章：文章应在 content/ 目录下（.md + front matter）"
+        } else {
+            "压缩包里没有找到可导入的文章"
+        }));
     }
     Ok(bundle)
+}
+
+fn is_image_key(lower: &str) -> bool {
+    const EXTS: [&str; 9] = ["jpg", "jpeg", "png", "gif", "webp", "avif", "svg", "bmp", "ico"];
+    lower
+        .rsplit_once('.')
+        .map(|(_, ext)| EXTS.contains(&ext))
+        .unwrap_or(false)
+}
+
+/// `content/pages/...` 是独立页面；`content/posts/...` 才是文章。
+fn is_kite_page(key: &str) -> bool {
+    let lower = key.replace('\\', "/").to_ascii_lowercase();
+    lower.starts_with("content/pages/") || lower.contains("/content/pages/")
+}
+
+/// Kite 把一篇文章和它的图片放在同一个目录，正文里只写文件名。
+/// 这里把 `photo.jpg` 展开成压缩包内路径，媒体替换才认得出。
+fn expand_bundle_refs(text: &str, md_key: &str, siblings: &HashMap<String, Vec<String>>) -> String {
+    let key = md_key.replace('\\', "/").to_ascii_lowercase();
+    let Some((dir, _)) = key.rsplit_once('/') else {
+        return text.to_string();
+    };
+    let Some(names) = siblings.get(dir) else {
+        return text.to_string();
+    };
+    let mut out = text.to_string();
+    for name in names {
+        // 只补没有目录部分的引用，带路径的原样保留
+        if name.contains('/') {
+            continue;
+        }
+        for lead in ["](", "src=\"", "src='"] {
+            for prefix in ["", "./"] {
+                let from = format!("{lead}{prefix}{name}");
+                if !out.contains(&from) {
+                    continue;
+                }
+                let to = format!("{lead}{dir}/{name}");
+                out = out.replace(&from, &to);
+            }
+        }
+    }
+    out
+}
+
+/// 只认 `site:` 段下的 title / description / language，注释与别的段一概不碰。
+fn parse_kite_site(text: &str) -> Option<SiteMeta> {
+    let mut meta = SiteMeta::default();
+    let mut in_site = false;
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if indent == 0 {
+            in_site = trimmed.starts_with("site:") && trimmed.len() <= 5;
+            continue;
+        }
+        if !in_site {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let value = value.trim().trim_matches(['"', '\'']).trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "title" => meta.title = Some(value.to_string()),
+            "description" => meta.description = Some(value.to_string()),
+            "language" => {
+                let lang = value.to_ascii_lowercase();
+                meta.language = Some(if lang.starts_with("zh") { "zh-CN".to_string() } else { "en".to_string() });
+            }
+            _ => {}
+        }
+    }
+    if meta.title.is_none() && meta.description.is_none() && meta.language.is_none() {
+        None
+    } else {
+        Some(meta)
+    }
 }
 
 fn is_markdown_key(lower: &str) -> bool {
@@ -175,7 +381,8 @@ fn should_import_md(key: &str, content: &[u8]) -> bool {
     if matches!(base, "readme.md" | "changelog.md" | "license.md" | "contributing.md" | "code_of_conduct.md") {
         return false;
     }
-    if lower.contains("node_modules/")
+    if is_secret_path(&lower)
+        || lower.contains("node_modules/")
         || lower.contains(".git/")
         || lower.contains("themes/")
         || lower.contains("archetypes/")
@@ -1093,5 +1300,91 @@ mod tests {
         assert_eq!(ascii_stem("../../etc/passwd.png"), "passwd");
         assert_eq!(ascii_stem("中文 图片.png"), "media");
         assert_eq!(normalize_key("./a/../b.png"), "a/../b.png");
+    }
+
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, b'I', b'H', b'D', b'R'];
+
+    #[test]
+    fn imports_kite_project_and_drops_secrets() {
+        let kite_yaml = "site:\n  title: 纸上写字\n  description: 一个用来测试的站\n  baseURL: https://example.com/blog/\n  language: zh-CN\nbuild:\n  pageSize: 5\n";
+        let post = "---\nid: 01J8KQ2P3R4S5T6V7W8X9YZ101\ntitle: 你好 Kite\nslug: hello-kite\nstatus: published\npublished_at: 2026-05-12T09:00:00Z\ntags: [Rust, 迁移]\ncategories: [指南]\ndescription: 从 Kite 搬来的一篇\n---\n\n正文第一段。\n\n![封面](cover.png)\n";
+        let held = "---\ntitle: 还没到点\nslug: later\nstatus: scheduled\npublished_at: 2030-01-01T00:00:00Z\n---\n\n未来再发。\n";
+        let about = "---\ntitle: 关于\nslug: about\nstatus: published\n---\n\n这是一页。\n";
+        let account = r#"{"username":"admin","password_hash":"$argon2id$SECRETHASH","totp":"JBSWY3DP"}"#;
+
+        let files = vec![
+            ("myblog/kite.yaml".to_string(), kite_yaml.as_bytes().to_vec()),
+            ("myblog/content/posts/hello-kite/index.md".to_string(), post.as_bytes().to_vec()),
+            ("myblog/content/posts/hello-kite/cover.png".to_string(), PNG.to_vec()),
+            ("myblog/content/posts/later.md".to_string(), held.as_bytes().to_vec()),
+            ("myblog/content/pages/about.md".to_string(), about.as_bytes().to_vec()),
+            // 备份里夹带的凭据，一个都不该进内存
+            ("myblog/.kite/secrets/account.json".to_string(), account.as_bytes().to_vec()),
+            ("myblog/.kite/secrets/profile.json".to_string(), br#"{"email":"a@b.c"}"#.to_vec()),
+            ("myblog/.git/config".to_string(), b"[remote \"origin\"]\n\turl = https://ghp_TOKEN@github.com/a/b\n".to_vec()),
+            ("myblog/id_rsa".to_string(), b"-----BEGIN OPENSSH PRIVATE KEY-----\nPRIVATEKEYBODY\n-----END OPENSSH PRIVATE KEY-----\n".to_vec()),
+            ("myblog/wp-config.php".to_string(), b"<?php define('DB_PASSWORD','DBPASS');".to_vec()),
+        ];
+        let zip = archive::zip_write(&files).unwrap();
+        let bundle = import_bytes("kite-backup.zip", &zip).unwrap();
+
+        assert_eq!(bundle.source, "Kite");
+        assert_eq!(bundle.posts.len(), 3);
+        assert_eq!(bundle.media.len(), 1);
+
+        let hello = bundle.posts.iter().find(|p| p.slug == "hello-kite").unwrap();
+        assert_eq!(hello.title, "你好 Kite");
+        assert_eq!(hello.excerpt, "从 Kite 搬来的一篇");
+        assert!(hello.tags.contains(&"Rust".to_string()));
+        assert!(hello.tags.contains(&"指南".to_string()));
+        assert!(hello.content.contains("content/posts/hello-kite/cover.png"), "{}", hello.content);
+
+        assert_eq!(bundle.posts.iter().find(|p| p.slug == "later").unwrap().status, STATUS_DRAFT);
+        assert_eq!(bundle.posts.iter().find(|p| p.slug == "about").unwrap().kind, KIND_PAGE);
+
+        let meta = bundle.meta.as_ref().expect("kite.yaml 里的站点信息");
+        assert_eq!(meta.title.as_deref(), Some("纸上写字"));
+        assert_eq!(meta.description.as_deref(), Some("一个用来测试的站"));
+        assert_eq!(meta.language.as_deref(), Some("zh-CN"));
+
+        let dump = format!(
+            "{:?}{:?}",
+            bundle
+                .posts
+                .iter()
+                .map(|p| (&p.title, &p.slug, &p.content, &p.excerpt))
+                .collect::<Vec<_>>(),
+            bundle.warnings
+        );
+        for secret in ["SECRETHASH", "ghp_TOKEN", "PRIVATEKEYBODY", "DBPASS", "JBSWY3DP", "a@b.c"] {
+            assert!(!dump.contains(secret), "备份里的凭据被导入了：{secret}");
+        }
+        assert!(bundle.warnings.iter().any(|w| w.contains("凭据")));
+    }
+
+    #[test]
+    fn secret_paths_are_recognised() {
+        for ok in [
+            "content/posts/a/index.md",
+            "static/img/logo.png",
+            "kite.yaml",
+            "config.yaml",
+            "themes/paper/theme.yaml",
+        ] {
+            assert!(!is_secret_path(ok), "误判为凭据：{ok}");
+        }
+        for bad in [
+            ".env",
+            ".env.local",
+            "a/.git/config",
+            ".kite/secrets/account.json",
+            "keys/site.pem",
+            "id_ed25519",
+            "x/credentials.json",
+            "wp-config.php",
+            "a/b/.ssh/id_rsa",
+        ] {
+            assert!(is_secret_path(bad), "凭据漏判：{bad}");
+        }
     }
 }

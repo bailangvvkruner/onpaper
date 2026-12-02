@@ -1769,3 +1769,16 @@ select {
 /* 取代模板里的行内 style，配合 CSP style-src 'self' */
 .mt-18 { margin-top: 18px; }
 .mt-tight { margin-top: -6px; }
+
+/* 导入页：说明「只搬内容，不搬凭据」 */
+.import-note {
+  margin: 10px 0 0;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--accent, #1d9e75);
+  background: var(--glass-quiet);
+  color: var(--ink-3);
+  font-size: 0.75rem;
+  line-height: 1.7;
+}
