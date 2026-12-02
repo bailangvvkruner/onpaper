@@ -30,15 +30,17 @@ use crate::AppState;
 
 /// 取真实客户端 IP。只有显式开启 `ONPAPER_TRUST_PROXY` 时才信任转发头，
 /// 否则任何人都能用伪造的 X-Forwarded-For 绕过所有限流。
-pub fn real_ip(headers: &HeaderMap, addr: SocketAddr, trust_proxy: bool) -> IpAddr {
+///
+/// **从右往左数第 `hops` 个才是客户端**，不是最左边那个。
+/// Nginx 的 `$proxy_add_x_forwarded_for` 是「原有 XFF + 真实地址」，
+/// 也就是**追加**：最左边那条完全由访客自己写，拿它当身份等于把限流开关交给对手。
+/// 默认 `hops = 1`（前面有一层反代）；两层反代时设 2，以此类推。
+pub fn real_ip(headers: &HeaderMap, addr: SocketAddr, trust_proxy: bool, hops: usize) -> IpAddr {
     if trust_proxy {
-        if let Some(raw) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = raw.split(',').next() {
-                if let Ok(ip) = first.trim().parse::<IpAddr>() {
-                    return normalise(ip);
-                }
-            }
+        if let Some(ip) = forwarded_ip(headers, hops) {
+            return normalise(ip);
         }
+        // XFF 缺失或格式不对时，才看 X-Real-IP（它由反代整条覆盖，不可追加）
         if let Some(raw) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
             if let Ok(ip) = raw.trim().parse::<IpAddr>() {
                 return normalise(ip);
@@ -46,6 +48,23 @@ pub fn real_ip(headers: &HeaderMap, addr: SocketAddr, trust_proxy: bool) -> IpAd
         }
     }
     normalise(addr.ip())
+}
+
+/// 从 X-Forwarded-For 里取名次为 `hops` 的地址（自右向左，1 = 最右）。
+///
+/// 右侧超出跳数的部分都是我们自己的反代写进去的，可信；
+/// 左侧多出来的条目一律不看。
+fn forwarded_ip(headers: &HeaderMap, hops: usize) -> Option<IpAddr> {
+    let raw = headers.get("x-forwarded-for")?.to_str().ok()?;
+    let parts: Vec<&str> = raw
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let hops = hops.max(1);
+    // 条目比跳数少时退回最左边那条（单层反代却被写成裸地址的兼容情况）
+    let idx = parts.len().saturating_sub(hops);
+    parts.get(idx)?.parse::<IpAddr>().ok()
 }
 
 fn normalise(ip: IpAddr) -> IpAddr {
@@ -363,21 +382,29 @@ impl LoginGuard {
     }
 
     /// 一次失败：三个维度同时记一笔
+    ///
+    /// 全局闸门**只统计「刚被自己的配额判死」的 IP**，不是统计失败次数。
+    /// 早先按失败次数算，八个 IP 各试十次就能凑够 80，把站长自己锁在门外 60 秒，
+    /// 而且可以无限续期 —— 那就是一个用八行脚本就能触发的登录拒绝服务。
+    /// 现在要触发全网冷却，得凑够 80 个**不同来源**同时打到各自上限，
+    /// 那才是真的分布式撞库。
     pub fn fail(&self, ip_key: &str, user: &str) -> (u32, u32) {
         let ip_hits = self.by_ip.record(ip_key);
         let user_hits = self.by_user.record(&user.to_ascii_lowercase());
         let now = Instant::now();
-        if let Ok(mut gate) = self.global.lock() {
-            if now.duration_since(gate.window_start) >= Duration::from_secs(60) {
-                gate.fails = 0;
-                gate.window_start = now;
-            }
-            gate.fails = gate.fails.saturating_add(1);
-            // 一分钟内全网 80 次失败，说明正在被大规模撞库，冷却 60 秒
-            if gate.fails >= 80 {
-                gate.until = now + Duration::from_secs(60);
-                gate.fails = 0;
-                gate.window_start = now;
+        if ip_hits == self.by_ip.limit {
+            if let Ok(mut gate) = self.global.lock() {
+                if now.duration_since(gate.window_start) >= Duration::from_secs(60) {
+                    gate.fails = 0;
+                    gate.window_start = now;
+                }
+                gate.fails = gate.fails.saturating_add(1);
+                // 一分钟内 80 个不同来源各自耗尽配额，说明正在被大规模撞库
+                if gate.fails >= 80 {
+                    gate.until = now + Duration::from_secs(60);
+                    gate.fails = 0;
+                    gate.window_start = now;
+                }
             }
         }
         (ip_hits, user_hits)
@@ -471,7 +498,7 @@ pub async fn shield_middleware(State(st): State<AppState>, req: Request, next: N
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0)
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
-    let ip = real_ip(req.headers(), peer, st.cfg.trust_proxy);
+    let ip = real_ip(req.headers(), peer, st.cfg.trust_proxy, st.cfg.trusted_hops);
     let key = bucket_of(ip);
     let path = req.uri().path();
     // 健康检查给监控用，不能被限速挡住
@@ -497,4 +524,54 @@ pub async fn shield_middleware(State(st): State<AppState>, req: Request, next: N
         return too_many(retry_after, lang);
     }
     next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    fn peer() -> SocketAddr {
+        "10.0.0.9:443".parse().unwrap()
+    }
+
+    fn xff(raw: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", raw.parse().unwrap());
+        h
+    }
+
+    /// 最左边那条是访客自己写的。Nginx 的 $proxy_add_x_forwarded_for 是追加，
+    /// 拿最左的当身份等于把限流开关交给对手。
+    #[test]
+    fn takes_the_rightmost_hop_not_the_spoofable_leftmost() {
+        let h = xff("1.2.3.4, 203.0.113.7");
+        assert_eq!(real_ip(&h, peer(), true, 1), "203.0.113.7".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn two_proxies_skip_two_hops() {
+        let h = xff("9.9.9.9, 1.2.3.4, 203.0.113.7");
+        assert_eq!(real_ip(&h, peer(), true, 2), "1.2.3.4".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn single_entry_still_works() {
+        let h = xff("203.0.113.7");
+        assert_eq!(real_ip(&h, peer(), true, 1), "203.0.113.7".parse::<IpAddr>().unwrap());
+    }
+
+    /// 没显式信任反代时，转发头一律不看，只认套接字地址。
+    #[test]
+    fn ignores_forwarded_headers_when_not_trusted() {
+        let h = xff("1.2.3.4, 203.0.113.7");
+        assert_eq!(real_ip(&h, peer(), false, 1), peer().ip());
+    }
+
+    /// IPv4-mapped 的 IPv6 必须与 IPv4 算同一个来源，否则换写法就能绕过计数。
+    #[test]
+    fn mapped_v6_normalises_to_v4() {
+        let h = xff("::ffff:203.0.113.7");
+        assert_eq!(real_ip(&h, peer(), true, 1), "203.0.113.7".parse::<IpAddr>().unwrap());
+    }
 }

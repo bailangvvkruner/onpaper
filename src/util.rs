@@ -24,11 +24,54 @@ pub fn fmt_date_zh(ts: i64) -> String {
     format!("{} 年 {} 月 {} 日", d.format("%Y"), d.format("%-m"), d.format("%-d"))
 }
 
-/// 按界面语言格式化日期：中文「2026 年 12 月 1 日」，英文「Dec 1, 2026」。
+/// 各语言的月份名。chrono 不带 locale 表（开了 unstable-locales 才能本地化），
+/// 十二个词而已，自己列出来比多背一个 feature 稳。
+fn month_name(lang: crate::i18n::Lang, m0: u32) -> &'static str {
+    const ES: [&str; 12] = [
+        "enero", "febrero", "marzo", "abril", "mayo", "junio",
+        "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
+    ];
+    const FR: [&str; 12] = [
+        "janvier", "février", "mars", "avril", "mai", "juin",
+        "juillet", "août", "septembre", "octobre", "novembre", "décembre",
+    ];
+    const DE: [&str; 12] = [
+        "Januar", "Februar", "März", "April", "Mai", "Juni",
+        "Juli", "August", "September", "Oktober", "November", "Dezember",
+    ];
+    const RU: [&str; 12] = [
+        "января", "февраля", "марта", "апреля", "мая", "июня",
+        "июля", "августа", "сентября", "октября", "ноября", "декабря",
+    ];
+    let table: &[&str; 12] = match lang {
+        crate::i18n::Lang::Es => &ES,
+        crate::i18n::Lang::Fr => &FR,
+        crate::i18n::Lang::De => &DE,
+        crate::i18n::Lang::Ru => &RU,
+        _ => return "",
+    };
+    table[(m0 as usize).min(11)]
+}
+
+/// 按界面语言格式化日期。
+///
+/// 中文「2026 年 12 月 1 日」、英文「Dec 1, 2026」、日文「2026年12月1日」、
+/// 韩文「2026년 12월 1일」、西语「1 de diciembre de 2026」、
+/// 法语「1 décembre 2026」、德语「1. Dezember 2026」、俄语「1 декабря 2026」。
 pub fn fmt_date(ts: i64, lang: crate::i18n::Lang) -> String {
+    use chrono::Datelike;
+    let d = local(ts);
+    let (y, m, day) = (d.year(), d.month(), d.day());
     match lang {
         crate::i18n::Lang::Zh => fmt_date_zh(ts),
-        crate::i18n::Lang::En => local(ts).format("%b %-d, %Y").to_string(),
+        // 英文走 chrono 自带的月份缩写表
+        crate::i18n::Lang::En => d.format("%b %-d, %Y").to_string(),
+        crate::i18n::Lang::Ja => format!("{y}年{m}月{day}日"),
+        crate::i18n::Lang::Ko => format!("{y}년 {m}월 {day}일"),
+        crate::i18n::Lang::Es => format!("{day} de {} de {y}", month_name(lang, m - 1)),
+        crate::i18n::Lang::Fr => format!("{day} {} {y}", month_name(lang, m - 1)),
+        crate::i18n::Lang::De => format!("{day}. {} {y}", month_name(lang, m - 1)),
+        crate::i18n::Lang::Ru => format!("{day} {} {y}", month_name(lang, m - 1)),
     }
 }
 

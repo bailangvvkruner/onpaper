@@ -29,8 +29,8 @@ Rust 1.100 · axum 0.8 · tokio · redb · minijinja · pulldown-cmark
 
 类似 Halo 的自托管博客：前台展示 + 后台写作，但不带插件市场、不带主题系统、不带工作流引擎。
 
-**前台**：首页分页、文章页（目录/上下篇/阅读进度）、标签页、归档、搜索、独立页面、RSS、Sitemap、robots.txt、404、中英双语切换
-**后台**：登录（argon2id + 会话 Cookie）、仪表盘、文章增删改、草稿、独立页面、标签、图片上传、站点设置、改密码、**粘贴即排版**、**旧站一键迁移**（Kite / Hugo / Halo / Hexo / Jekyll / Ghost / WordPress / RSS，只搬内容不搬凭据）、中英双语界面
+**前台**：首页分页、文章页（目录/上下篇/阅读进度）、标签页、归档、搜索、独立页面、RSS、Sitemap、robots.txt、404、八种语言切换
+**后台**：登录（argon2id + 会话 Cookie）、仪表盘、文章增删改、草稿、独立页面、标签、图片上传、站点设置、改密码、**粘贴即排版**、**旧站一键迁移**（Kite / Hugo / Halo / Hexo / Jekyll / Ghost / WordPress / RSS，只搬内容不搬凭据）、八种语言界面
 
 ## 二、性能是怎么做到的
 
@@ -136,6 +136,48 @@ p99 同时从 11.3 ms 降到 10.6 ms。这次和上一轮不同：上一轮的�
 1. **峰值堆的 96% 是一次性的**：`argon2` 计算口令哈希时按参数申请 19.92 MB，只发生 141 次（登录/建号），和请求量无关。也就是说 2 GB 的机器上，这个博客的常驻内存只有 16 MB 上下，剩下的都是内核页缓存。
 2. **没有泄漏**：跑了 6.47M 次分配之后只留下 100 KB，是进程生命周期内的一次性结构。分配次数看着多，但除以请求数约 60～70 次/请求，属于 hyper + axum 的正常水平。
 
+### 这一轮：缓存分片 / singleflight / 八语言的 A/B
+
+把改动前的提交单独导出编译（`git archive HEAD` → `/root/before`），两个二进制在同一台机器、同一份数据副本、同一端口**交替**跑；每轮 3 次 8 秒取最好，奇偶轮互换先后顺序抵消机器状态漂移。脚本：`tools/ab_bench.sh`（c200）、`tools/c1_bench.sh`（c1）、`tools/microbench.rs`（热路径微基准）、`tools/mem_bench.sh`（RSS）。
+
+| 场景 | 改动前 | 改动后 | 变化 |
+| --- | --- | --- | --- |
+| 标签页 `/tag/nodejs` (c=200) | 20,011 req/s · p99 19.80 ms | **48,468 req/s** · p99 9.47 ms | **+142%** |
+| 搜索页 `/search?q=rust` (c=200) | 15,496 req/s · p99 25.07 ms | **46,165 req/s** · p99 9.53 ms | **+198%** |
+| 首页 `/` (c=200，缓存命中) | 47,035 req/s | 47,258 req/s | +0.5%（噪声内持平） |
+| 文章页 (c=200，缓存命中) | 44,923 req/s · p99 9.96 ms | 45,162 req/s · p99 9.75 ms | +0.5%，p99 −2.1% |
+| 首页单连接 (c=1) | 24,040 req/s | 23,972 req/s | 持平 |
+
+**为什么前两行能翻倍、后三行不能**：标签页原来在缓存命中之前就遍历全库、为每篇文章构造 `PostCard`（含 `plain_text`），命中也白做一遍；搜索页原来每次请求都全量扫描 + 生成片段。把卡片构造移进 `render::cached` 的闭包、给搜索加有界 LRU 之后，这两条路径从「每请求全量渲染」变成「一次渲染 + 之后纯字节直出」。而首页/文章页本来就是纯缓存命中，本轮没动它的算法，只做了等价改写，所以持平是预期结果，不该报成提升。
+
+热路径微基准（同进程跑改动前后两份实现，2 核服务器上 `rustc -O` 编译）：
+
+| 热路径 | 改动前 | 改动后 | 倍数 |
+| --- | --- | --- | --- |
+| `plain_text` 折叠链接，2 万个 `[` | 145.6 ms（O(N²)） | 0.115 ms（O(N)） | **1260×** |
+| `strip_block` 剥离 1200 个 script 块（3.6 MB） | 217 ms + **2080 MB** 临时分配 | 8.8 ms + 0 | **24.8×** |
+| `PageCache::insert` 连续 2000 次写入（512 页缓存） | 199 ms · 复制 302 万条 | 18 ms · 复制 27 万条 | **11.1×** |
+
+前两行同时是安全修复：管理员粘贴一段全是 `[` 的正文、或导入一个含这种正文的 ZIP，旧实现能把 tokio worker 占死；10 MB 的粘贴内容会在循环里产生数十 GB 临时分配。第三行来自 `PageCache` 改 16 分片——原来每次 insert 都 clone 整张表并抢一把全局锁。
+
+另外几处不体现在 QPS 表里、但同样重要：
+
+- **per-key singleflight**：`render::cached` 未命中时先按 key 拿构建锁再双检缓存，改稿/清缓存后涌进来的 N 个请求只有一个真正渲染 + 压缩。单元测试用 32 个线程同时撞一个空缓存，断言 `build` 只被调用 1 次。
+- **`AppState::reload()` 整个搬进 `spawn_blocking`**：原来在 async 线程里同步做全量索引重建，写操作期间会拖住读请求。
+- **响应头预构建 + `Arc` 借用**：命中时不再做 4 次 `HeaderMap::insert`（改成一次 `HeaderMap::clone` 模板），`data.load_full()` 改成 `load()` 借用，分片索引用首/尾字节 + 长度代替一整轮 FxHash。
+- **模板环境按需构建**：八门语言一次性全编译会常驻八份模板 AST，改成 `OnceLock`，预热只建「站点默认 + 英文」两门。
+- **Accept-Encoding 的 q 值**：旧写法只要出现过 `br` 就选 br，`gzip;q=1.0, br;q=0.1` 的偏好被无视；现在按 q 取最高，打平才选 br。
+
+内存（20s 首页 + 10s 文章页，c=100，读 `/proc/<pid>/status` 的 `VmHWM`）：
+
+| 指标 | 改动前 | 改动后 |
+| --- | --- | --- |
+| 启动后 RSS | 14.73 MB | **14.03 MB（−4.8%）** |
+| 压测后 RSS | 18.44 MB | **18.04 MB（−2.1%）** |
+| 峰值 RSS | 30.36 MB | 30.36 MB（持平） |
+
+文章页不再 `p.clone()` 整篇 `Post`（改借用），索引统一 `Arc<Post>`，收益主要体现在缓存重建期的临时分配；常驻内存的下降主要来自模板环境按需构建。峰值持平，因为 argon2 登录时的 19.92 MB 一次性申请才是峰值来源。
+
 ## 三、目录结构
 
 ```
@@ -148,7 +190,8 @@ src/
   admin.rs      后台路由与鉴权
   security.rs   密码哈希、会话、CSRF 双重提交
   guard.rs      全站限速、登录防爆破、Argon2 并发闸门、安全日志
-  i18n.rs       中英文案表、语言判定、后台任务的语言上下文
+  i18n.rs       八语言词条表、语言判定、后台任务的语言上下文
+  i18n_extra.rs 日/韩/西/法/德/俄 六门语言的前台词条（缺词回落英文）
   sanitize.rs   HTML 白名单过滤（含实体解码，防协议绕过）
   archive.rs    自写 ZIP 读写（单条目/总量/条目数三重上限）
   backup.rs     JSON 全量备份与 Markdown ZIP 导入导出
@@ -212,6 +255,7 @@ cargo build --release
 | `ONPAPER_WORKERS` | CPU 核心数 | tokio 工作线程数 |
 | `ONPAPER_TIMING` | 关闭 | 设为 1 时在响应头返回 `Server-Timing`（默认关闭，省掉每请求的浮点格式化） |
 | `ONPAPER_TRUST_PROXY` | 关闭 | 信任 `X-Forwarded-For`，仅在反向代理后面才开 |
+| `ONPAPER_TRUSTED_HOPS` | `1` | 前面有几层反代。XFF 自右向左数第 N 个才是真实客户端；CDN + Nginx 这种两层就设 `2` |
 | `ONPAPER_SECURE` | 自动 | 设为 1 时给 Cookie 加 `Secure`、响应加 HSTS。HTTPS 在反向代理上终止、`ONPAPER_BASE_URL` 又是空的时候需要显式打开 |
 | `ONPAPER_RATE_DYNAMIC` | `600` | 每 IP 每分钟动态请求上限（本机压测时可临时调高） |
 | `ONPAPER_RATE_ASSETS` | `2400` | 每 IP 每分钟静态/媒体请求上限（视频拖动会连发 Range） |
@@ -282,40 +326,43 @@ location / {
     proxy_pass http://127.0.0.1:8080;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    # 用 $remote_addr，不要用 $proxy_add_x_forwarded_for。
+    # 后者是「追加」：访客自己发的 X-Forwarded-For 会被原样带上，
+    # 他随手写一个假地址就能让限速和登录封禁全部失效。
+    proxy_set_header X-Forwarded-For $remote_addr;
     proxy_set_header X-Forwarded-Proto $scheme;
 }
 ```
 
+> 带 `X-Forwarded-For` 时，OnPaper 取的是**自右向左第一个**地址（也就是直连你的
+> 那一跳写进去的真实地址），不是最左边那条。如果前面有两层反代（例如 CDN + Nginx），
+> 把 `ONPAPER_TRUSTED_HOPS` 设成 `2`；再多就依次加一。
+
 > 站点用 HTTPS 时把 `ONPAPER_BASE_URL` 设为 `https://你的域名`，会话 Cookie 会自动加上 `Secure`。
 
-## 七、双语（默认中文，可手动切换）
+## 七、八种语言（默认中文，可自己选）
 
-前台和后台都做了中英双语，**默认中文**，访客自己决定要不要换。
+前台支持 **中文（默认）、English、日本語、한국어、Español、Français、Deutsch、Русский** 八种，导航右上角的下拉菜单任选，选择写进 Cookie 记一年。后台 `/admin/settings` 可以把站点默认语言设成其中任意一种。
 
-**访客怎么切**：右上角导航里的 `EN` / `中文` 胶囊按钮，点一下换语言，位置不变、页面不刷新到别的地址，Cookie 记一年。
+**默认中文**：没有 Cookie 的新访客一律先看到中文；站长的设置只对「第一次来、还没手动选过」的人生效。
 
-**后台怎么设默认语言**：`/admin/settings` → 语言 → 中文 / English。这只影响「第一次来、还没选过」的访客；已经手动选过的人仍然按自己的选择走。
+**判定顺序**：`op_lang` Cookie → 站点默认语言，**不读 `Accept-Language`**。刻意如此：按浏览器语言自动切会让站长的选择失效（英文系统的中文访客会看到英文）。
 
-语言判定顺序：`op_lang` Cookie → 站点设置里的默认语言，**不读 `Accept-Language`**。这一点是刻意的：按浏览器语言自动切会让站长的选择失效（英文系统的中文访客会看到英文），所以「默认」就是站长定的那门语言，访客想换就点按钮。
+**优先级与保存**：访客的 Cookie 高于站点默认；站长改默认语言时，保存响应会顺手把自己的 Cookie 同步成新值，避免「改完自己看不到变化」。
 
-实现上有三个决定值得说：
+实现上的几个决定：
 
 | 决定 | 原因 |
 | --- | --- |
-| 两个 `minijinja::Environment`，模板里只写 `t('nav.posts')` | 语言在编译模板时绑定，渲染时不做任何查表或字符串拼接，模板文件也只有一份 |
-| 缓存键按语言分片（`index` / `index:en`） | 中英文各存一份预压缩好的字节，切换语言仍然是缓存命中 |
-| 后台用 `tokio::task_local!` 传语言 | 12 个 handler 不用各自加参数，登录页这种未鉴权页面也能正确显示语言 |
+| 中英词条成对维护在 `i18n.rs`，其余六门在 `i18n_extra.rs` | 后台文案量大，只给访客看得到的部分做全译；缺词自动回落英文，不会出现占位符 |
+| 每门语言一套 `minijinja::Environment`，模板里只写 `t('nav.posts')` | 语言在编译模板时绑定，渲染时零查表；八套环境用 `OnceLock` 按需构建，不常驻八份 AST |
+| 缓存键带语言后缀（`index:1:ja`） | 每门语言各存一份预压缩字节，切换语言仍是缓存命中；高频键用 `Cow` 省掉堆分配 |
+| 后台用 `tokio::task_local!` 传语言 | 十几个 handler 不用各自加参数，登录页这种未鉴权页面也能正确显示 |
+| 日期按语言格式化（`fmt_date(ts, lang)`） | 中文「2026 年 12 月 2 日」、英文 `Dec 2, 2026`、日文 `2026年12月2日`、韩文 `2026년 12월 2일`…… 登录失败、429、静态 404 也全部走词表 |
 
-`src/i18n.rs` 里是一张 285 条的对照表，`cargo test` 会断言「每个 key 中英文都非空」，漏翻会直接失败。
+`cargo test` 会断言中英文词条成对非空，并覆盖 q 值协商、CSRF 会话绑定、XFF 可信跳数等回归。
 
-这一轮补掉的翻译漏洞：
-
-- **日期**：英文界面原来显示「2026 年 12 月 2 日」，现在跟着语言走，英文是 `Dec 2, 2026`。列表、文章页、搜索、后台仪表盘统一改成一个 `fmt_date(ts, lang)`。
-- **登录失败提示**：原来写死中文「用户名或密码不正确」，现在跟着访客的语言走。
-- **限速页**：`429` 那一页是限速层在最外层直接吐的，原来也是写死中文，现在同样按 `op_lang` 输出。
-- **改默认语言看不到变化**：访客的 Cookie 优先级高于站点默认，站长以前点过切换的话，改完设置自己看还是旧语言。现在保存时如果默认语言变了，顺手把 Cookie 同步成新值，保存完立刻看到效果。
-- **提示文案**：站点地址、页脚文字、默认语言三处都补了说明，页脚字段还标了「`© 作者 ·` 由模板自动加」，避免重复。
+本轮补掉的翻译漏洞：英文界面日期仍输出中文、登录失败/限速页/静态 404 写死中文、改默认语言后站长自己看不到变化、站点地址/页脚/语言三处缺说明。
 
 
 
@@ -393,12 +440,17 @@ ZIP 里的图片按真实文件头校验类型（不信扩展名），写入 `up
 | 开放重定向 | 语言切换只接受站内路径，`//host`、`/\host`、`\host`、带 CR/LF 的 Referer 全部回首页 |
 | 响应头 | CSP 不含 `unsafe-inline`（内联样式已全部换成 class，错误页也改成外置 `error.css`）；`frame-src 'none'`、`base-uri 'none'`、`object-src 'none'`；文档加 `Cross-Origin-Resource-Policy: same-origin`，媒体文件不加（否则 RSS 阅读器与外站引用会挂） |
 | 缓存投毒 | 页面按语言分区，HTML 响应带 `Vary: Accept-Encoding, Cookie`，共享缓存不会把中文页喂给英文用户 |
-| CSRF | 所有写操作（含预览、上传、退出）都校验双重提交令牌；上传额外接受自定义头 `X-CSRF-Token` |
+| CSRF | 所有写操作校验令牌，且令牌**绑定会话**（`op_session` 里的 `csrf` 字段）：能往父域投毒 `op_csrf` 的子域也拿不到 HttpOnly 会话，双提交不再成立。登录响应下发的就是会话里那一个值；上传额外接受 `X-CSRF-Token` |
 | CC / 扫目录 | 分片计数全站限速，IPv6 按 /64 聚合；静态资源单独一档，被拦请求在最外层直接返回，不进渲染逻辑 |
 | 会话 | 令牌固定 64 位十六进制，格式非法直接拒；`HttpOnly` 会话 Cookie，改密码后踢掉该账号其它会话 |
 | 目录穿越 | 上传、媒体删除、快照下载统一走 `safe_rel_path` / `safe_snapshot_name`；上传文件名由服务端随机生成 |
 | 信息泄露 | 公开 `/healthz` 只回 `{"status":"ok"}`（不再带运行时长）；后台页面 `noindex`；错误页转义动态文案、不引内联样式；默认不发 `Server-Timing`；响应里没有 `Server` / `X-Powered-By` |
 | 源站地址泄露 | RSS、Sitemap、robots.txt 里的绝对链接只认后台配置的「站点地址」或 `ONPAPER_BASE_URL`，**绝不回落到监听地址**；两者都没配时输出站内相对路径，宁可不合规也不把内网坐标写出去。后台填成裸 IP 会当场告警 |
+| 转发头伪造 | `ONPAPER_TRUST_PROXY` 默认关闭；开启后按 `ONPAPER_TRUSTED_HOPS` **自右向左**数第 N 跳取真实 IP（Nginx 的 `$proxy_add_x_forwarded_for` 是追加，取最左等于把限速开关交给对手）。IPv4-mapped IPv6 归一后再计数 |
+| PDF / SVG 内联 | `Content-Disposition` 只允许写一次：PDF 与 SVG 强制 `attachment`，SVG 另加 `sandbox` CSP。早先后写的 `inline` 把前面的 `attachment; filename=...` 覆盖了，PDF 一直内联打开 |
+| 解析层 CPU DoS | `plain_text` 的链接折叠改一趟线性扫描（大量 `[` 从 O(N²) 降 O(N)）；`strip_block` 不再在循环里对剩余全文反复 `to_ascii_lowercase()`，10MB 粘贴不再产生数十 GB 临时分配 |
+| 导入字符边界 | 日期前缀先按 ASCII 字节判断再切片，非 UTF-8 边界不会让整批导入 panic |
+| 全局登录闸门 | 只有「某个 IP 恰好耗尽自己的配额」才给全局计数加一；80 个**不同来源**各自耗尽配额才触发 60 秒冷却。旧写法每次失败都加一，对手用 80 次随机失败就能把全站登录锁死 |
 | 恶意导入包 | 识别失败的包只回一句「结构异常」；ZIP 条目数/总量/单文件三重上限；解压时 `take()` 限流，不信目录声明长度 |
 | 解析层崩溃 | 富文本、备份包、智能识别的纯同步解析全部跑在 `safe::guarded` 里，`panic` 被收敛成一次普通失败（400 + 提示），不会掐断连接、更不会带走进程 |
 
@@ -416,7 +468,7 @@ IMPORT_HOST=你的域名 IMPORT_PASS=后台密码 python tools/test_import.py
 # 前端指标：CLS / LCP / 长任务 / 交互延迟（--mobile --throttle 走 4× CPU + 1.6 Mbps）
 python tools/perf.py --path=/ --mobile --throttle
 
-cargo test --release                            # 43 个单元测试（XSS / 跳转 / ZIP / 备份 / 识别 / 压缩协商 / 双语词表）
+cargo test --release                            # 64 个单元测试（XSS / 跳转 / ZIP / 备份 / 识别 / 压缩协商 / 词表 / singleflight / XFF / 会话编解码）
 ```
 
 > 爆破与限速测试会消耗来源 IP 的计数额度，跑完重启一次服务即可清空内存中的计数。

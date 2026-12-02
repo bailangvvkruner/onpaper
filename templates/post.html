@@ -19,10 +19,8 @@
       <span>{{ t('list.about') }}{{ post.minutes }}{{ t('list.minutes') }}</span>
       <span class="dot" aria-hidden="true">·</span>
       <span>{{ post.characters }}{{ t('post.characters') }}</span>
-      {% if post.views > 0 %}
-      <span class="dot" aria-hidden="true">·</span>
-      <span>{{ post.views }}{{ t('post.views') }}</span>
-      {% endif %}
+      <span class="dot" aria-hidden="true" data-views-dot{% if post.views == 0 %} hidden{% endif %}>·</span>
+      <span data-views-for="{{ post.id }}"{% if post.views == 0 %} hidden{% endif %}><b data-views-n>{{ post.views }}</b>{{ t('post.views') }}</span>
     </div>
     {% if post.tags %}
     <ul class="tag-list">

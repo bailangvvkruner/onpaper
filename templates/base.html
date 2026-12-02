@@ -35,7 +35,12 @@
       <a href="/archive"{% if nav == "archive" %} class="is-active" aria-current="page"{% endif %}>{{ t('nav.archive') }}</a>
       <a href="/tags"{% if nav == "tags" %} class="is-active" aria-current="page"{% endif %}>{{ t('nav.tags') }}</a>
       <a href="/search"{% if nav == "search" %} class="is-active" aria-current="page"{% endif %}>{{ t('nav.search') }}</a>
-      <a class="lang-toggle" href="/lang/{{ lang_next }}" title="{{ t('lang.switch') }}" hreflang="{{ lang_next }}" rel="alternate">{{ lang_next_label }}</a>
+      <details class="lang-menu">
+        <summary class="lang-toggle" title="{{ t('lang.switch') }}" aria-label="{{ t('lang.switch') }}">{{ lang_short }}</summary>
+        <ul class="lang-list">
+          {% for l in langs %}<li><a href="/lang/{{ l.code }}" hreflang="{{ l.code }}" lang="{{ l.code }}"{% if l.active %} aria-current="true"{% endif %}>{{ l.label }}</a></li>{% endfor %}
+        </ul>
+      </details>
       <button class="theme-toggle" type="button" aria-label="{{ t('nav.theme') }}" title="{{ t('nav.theme') }}">
         <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
           <g class="icon-sun" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">

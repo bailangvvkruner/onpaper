@@ -291,4 +291,23 @@
       }
     }
   });
+
+  /* ---------------- 浏览量：页面是缓存直出的，数字单独取 ---------------- */
+  var viewEl = document.querySelector('[data-views-for]');
+  if (viewEl && window.fetch) {
+    fetch('/views/' + encodeURIComponent(viewEl.getAttribute('data-views-for')), {
+      headers: { Accept: 'application/json' },
+      credentials: 'same-origin'
+    })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (data) {
+        if (!data || typeof data.n !== 'number') return;
+        var num = viewEl.querySelector('[data-views-n]');
+        if (num) num.textContent = String(data.n);
+        viewEl.hidden = false;
+        var dot = document.querySelector('[data-views-dot]');
+        if (dot) dot.hidden = false;
+      })
+      .catch(function () { /* 拿不到就保持服务端那个数，不影响阅读 */ });
+  }
 })();

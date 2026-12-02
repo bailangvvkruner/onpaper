@@ -936,9 +936,11 @@ fn split_date_prefix(stem: &str) -> Option<(&str, &str)> {
     }
     let bytes = stem.as_bytes();
     if bytes[4] == b'-' && bytes[7] == b'-' {
-        let date = &stem[..10];
+        // 必须用 get()：文件名是「2024-01-中文标题」这种时，第 10 个**字节**
+        // 正落在一个汉字的中间，直接切片会 panic，一条文件名就能让整批导入失败。
+        let date = stem.get(..10)?;
         if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok() {
-            let rest = stem[10..].trim_start_matches(['-', '_', ' ']);
+            let rest = stem.get(10..)?.trim_start_matches(['-', '_', ' ']);
             if !rest.is_empty() {
                 return Some((date, rest));
             }
@@ -1360,6 +1362,16 @@ mod tests {
             assert!(!dump.contains(secret), "备份里的凭据被导入了：{secret}");
         }
         assert!(bundle.warnings.iter().any(|w| w.contains("凭据")));
+    }
+
+    #[test]
+    fn date_prefix_never_slices_inside_a_character() {
+        // 「2024-01-中文标题」的第 10 个字节正落在“中”字中间，
+        // 直接 &stem[..10] 会 panic，一个文件名就能让整批导入失败。
+        assert_eq!(split_date_prefix("2024-01-中文标题"), None);
+        assert_eq!(split_date_prefix("2024-01-15-中文标题"), Some(("2024-01-15", "中文标题")));
+        assert_eq!(split_date_prefix("2024-01-15-hello"), Some(("2024-01-15", "hello")));
+        assert_eq!(split_date_prefix("短"), None);
     }
 
     #[test]

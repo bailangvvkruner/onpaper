@@ -3,6 +3,7 @@ mod archive;
 mod backup;
 mod guard;
 mod i18n;
+mod i18n_extra;
 mod importer;
 mod markdown;
 mod media;
@@ -41,6 +42,8 @@ pub struct Config {
     pub admin_pass: Option<String>,
     /// 只有显式开启时才信任 X-Forwarded-For，默认关闭以防限流被绕过
     pub trust_proxy: bool,
+    /// 信任几层反代：XFF 自右向左数第 N 个才是客户端（默认 1）
+    pub trusted_hops: usize,
     /// base_url 是 https 时给 Cookie 加 Secure、给响应加 HSTS
     pub secure: bool,
     /// 是否在响应头里带 Server-Timing（默认关闭，格式化浮点数在热路径上很贵）
@@ -58,6 +61,8 @@ pub struct Inner {
     pub store: Arc<store::Store>,
     pub data: Arc<ArcSwap<SiteData>>,
     pub cache: Arc<render::PageCache>,
+    /// 搜索页的有界 LRU：键是访客输入，不能进无界的 PageCache
+    pub search: render::SearchCache,
     pub env: Arc<render::Envs>,
     pub assets: Arc<render::Assets>,
     pub media: Arc<media::MediaIndex>,
@@ -78,16 +83,26 @@ impl std::ops::Deref for AppState {
 
 impl AppState {
     /// 写操作之后重建内存索引并清空页面缓存
-    pub fn reload(&self) {
+    /// 重建索引，并把公开页面重新预热。
+    ///
+    /// 读库 + 解析全部正文是纯阻塞活。以前它直接在 async 线程上跑：
+    /// 站长点一次保存，所有正在读的请求就跟着排队等这一次全量重建。
+    /// 现在丢给 blocking 线程池，await 回来后数据已经换好 ——
+    /// 顺序没变（保存完立刻重定向能看到新内容），但 worker 不再被占住。
+    pub async fn reload(&self) {
+        let st = self.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || st.reload_blocking()).await {
+            tracing::error!("重建索引任务失败: {err}");
+        }
+    }
+
+    fn reload_blocking(&self) {
         match store::load_site(&self.store) {
             Ok(data) => {
                 self.data.store(Arc::new(data));
                 self.cache.clear();
-                // 后台重新预热，让第一位访客也命中缓存
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    let state = self.clone();
-                    handle.spawn_blocking(move || web::prewarm(&state));
-                }
+                // 预热本来就在 blocking 线程里，直接跑，不再多套一层
+                web::prewarm(self);
             }
             Err(err) => tracing::error!("重建索引失败: {err:#}"),
         }
@@ -221,12 +236,14 @@ async fn run() -> anyhow::Result<()> {
             admin_user: admin_user.clone(),
             admin_pass: admin_pass.clone(),
             trust_proxy: env_flag("ONPAPER_TRUST_PROXY"),
+            trusted_hops: env_or("ONPAPER_TRUSTED_HOPS", "1").trim().parse().unwrap_or(1),
             secure,
             timing: env_flag("ONPAPER_TIMING"),
         }),
         store: store.clone(),
         data: Arc::new(ArcSwap::from_pointee(site)),
         cache: render::PageCache::new(),
+        search: render::SearchCache::new(256),
         env: Arc::new(env_handle),
         assets: Arc::new(assets),
         media: media_index,
@@ -328,6 +345,8 @@ async fn run() -> anyhow::Result<()> {
         .route("/tags", get(web::tags_index))
         .route("/archive", get(web::archive))
         .route("/search", get(web::search))
+        // 页面是缓存直出的，浏览量必须单独取一次，否则永远是渲染那一刻的数字
+        .route("/views/{id}", get(web::views_json))
         .route("/feed.xml", get(web::feed))
         // 老读者的订阅地址五花八门，别名一律指向同一个 feed，
         // 从 WordPress / Hexo 迁过来的订阅不会断

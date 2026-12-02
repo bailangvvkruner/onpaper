@@ -36,19 +36,28 @@ bench() {
   printf '%s %s' "$best" "$lat"
 }
 
-echo "路径 $PATH_URL · 每轮 3 次 8s 取最好成绩"
+# 跑一个二进制，输出 "req/s p99"
+run_one() { # $1=binary $2=data $3=cwd
+  start "$1" "$2" onpaper-abn "$3" >/dev/null || { echo "0 0"; return 1; }
+  local r
+  r=$(bench)
+  stop onpaper-abn
+  printf '%s' "$r"
+}
+
+echo "路径 $PATH_URL · 每轮 3 次 8s 取最好成绩 · 奇偶轮互换先后以抵消机器状态漂移"
 printf '%-6s %12s %10s\n' 轮次 新版req/s 旧版req/s
 for i in $(seq 1 "$N"); do
   stop onpaper
-  start "$NEW" /root/ab-new onpaper-abn "${NEW_CWD:-/root/onpaper}" || exit 1
-  read -r nq np <<<"$(bench)"
-  stop onpaper-abn
-
-  stop onpaper
-  start "$OLD" /root/ab-old onpaper-abn "${OLD_CWD:-/root/onpaper}" || exit 1
-  read -r oq op <<<"$(bench)"
-  stop onpaper-abn
-
+  if [ $((i % 2)) -eq 1 ]; then
+    read -r nq np <<<"$(run_one "$NEW" /root/ab-new "${NEW_CWD:-/root/onpaper}")"
+    stop onpaper
+    read -r oq op <<<"$(run_one "$OLD" /root/ab-old "${OLD_CWD:-/root/onpaper}")"
+  else
+    read -r oq op <<<"$(run_one "$OLD" /root/ab-old "${OLD_CWD:-/root/onpaper}")"
+    stop onpaper
+    read -r nq np <<<"$(run_one "$NEW" /root/ab-new "${NEW_CWD:-/root/onpaper}")"
+  fi
   printf '%-6s %12s %10s   (p99 新 %s / 旧 %s)\n' "$i" "$nq" "$oq" "$np" "$op"
 done
 

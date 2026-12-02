@@ -35,6 +35,12 @@
         <select name="language">
           <option value="zh-CN"{% if site.language == "zh-CN" %} selected{% endif %}>{{ t('admin.language.zh') }}</option>
           <option value="en"{% if site.language == "en" %} selected{% endif %}>{{ t('admin.language.en') }}</option>
+          <option value="ja"{% if site.language == "ja" %} selected{% endif %}>日本語</option>
+          <option value="ko"{% if site.language == "ko" %} selected{% endif %}>한국어</option>
+          <option value="es"{% if site.language == "es" %} selected{% endif %}>Español</option>
+          <option value="fr"{% if site.language == "fr" %} selected{% endif %}>Français</option>
+          <option value="de"{% if site.language == "de" %} selected{% endif %}>Deutsch</option>
+          <option value="ru"{% if site.language == "ru" %} selected{% endif %}>Русский</option>
         </select>
         <small class="field-hint">{{ t('admin.field.language_hint') }}</small>
       </label>

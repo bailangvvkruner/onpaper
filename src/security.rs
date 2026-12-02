@@ -88,6 +88,31 @@ pub fn valid_token(token: &str) -> bool {
 pub struct Session {
     pub user: String,
     pub exp: i64,
+    /// 会话绑定的 CSRF 令牌。
+    ///
+    /// 早先 CSRF 令牌放在一个独立 Cookie 里（双提交模式），校验只比较
+    /// 「Cookie 里的值 == 表单里的值」。这条路有个结构性弱点：能控制
+    /// 任一同站子域的人，可以用 `Domain=.example.com` 往父域塞一个
+    /// 自己知道值的 `op_csrf`，双提交立刻成立，CSRF 防护归零。
+    /// 令牌改成会话的一部分之后，攻击者必须知道受害者的 op_session
+    /// （HttpOnly，拿不到）才能算出对应令牌，投毒 Cookie 不再有用。
+    pub csrf: String,
+}
+
+impl Session {
+    /// 把会话压成一行存进 redb：`user|exp|csrf`
+    fn encode(&self) -> String {
+        format!("{}|{}|{}", self.user, self.exp, self.csrf)
+    }
+
+    /// 第三段是后加的：老会话没有，解析成空串，调用方会回退到旧的双提交校验。
+    fn decode(text: &str) -> Option<Session> {
+        let mut parts = text.split('|');
+        let user = parts.next()?.to_string();
+        let exp: i64 = parts.next()?.parse().ok()?;
+        let csrf = parts.next().unwrap_or("").to_string();
+        Some(Session { user, exp, csrf })
+    }
 }
 
 /// 会话：内存缓存 + redb 持久化，重启不掉登录。
@@ -105,12 +130,19 @@ impl SessionStore {
     pub fn create(&self, user: &str) -> Result<String> {
         let token = random_hex(32);
         let exp = crate::util::now_secs() + SESSION_TTL;
-        let session = Session { user: user.to_string(), exp };
-        self.store.session_put(&token, &format!("{}|{}", session.user, exp))?;
+        let session = Session { user: user.to_string(), exp, csrf: random_hex(16) };
+        self.store.session_put(&token, &session.encode())?;
         if let Ok(mut cache) = self.cache.write() {
             cache.insert(token.clone(), session);
         }
         Ok(token)
+    }
+
+    /// 登录后要把**会话里绑定的那个** CSRF 值写进 Cookie。
+    /// 另生成一个随机值会让「Cookie 双提交」和「会话绑定」对不上，
+    /// 结果是登录成功后的每一个后台表单都 403。
+    pub fn csrf_of(&self, token: &str) -> Option<String> {
+        self.get(token).map(|s| s.csrf).filter(|c| !c.is_empty())
     }
 
     pub fn get(&self, token: &str) -> Option<Session> {
@@ -127,13 +159,10 @@ impl SessionStore {
         }
         // 缓存未命中：回落数据库（多进程或重启后会走到这里）
         let text = self.store.session_get(token).ok().flatten()?;
-        let mut parts = text.split('|');
-        let user = parts.next()?.to_string();
-        let exp: i64 = parts.next()?.parse().ok()?;
-        if exp <= crate::util::now_secs() {
+        let session = Session::decode(&text)?;
+        if session.exp <= crate::util::now_secs() {
             return None;
         }
-        let session = Session { user, exp };
         if let Ok(mut cache) = self.cache.write() {
             cache.insert(token.to_string(), session.clone());
         }
@@ -182,4 +211,40 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
         diff |= a[i] ^ b[i];
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 登录响应必须把 session.csrf 写进 op_csrf（见 SessionStore::csrf_of）。
+    /// 这里锁住「编解码不丢第三段」——丢了的后果是登录后所有表单 403。
+    #[test]
+    fn csrf_survives_a_round_trip() {
+        let s = Session {
+            user: "admin".to_string(),
+            exp: 1_700_000_000,
+            csrf: "a1b2c3d4".to_string(),
+        };
+        let text = s.encode();
+        assert_eq!(text, "admin|1700000000|a1b2c3d4");
+        let back = Session::decode(&text).unwrap();
+        assert_eq!(back.user, "admin");
+        assert_eq!(back.exp, 1_700_000_000);
+        assert_eq!(back.csrf, s.csrf);
+    }
+
+    /// 升级前写下的老会话只有两段，必须能读出来且 csrf 为空，
+    /// 让 csrf_from 回退到双提交，而不是把老用户全部踢下线。
+    #[test]
+    fn legacy_session_without_csrf_still_loads() {
+        let s = Session::decode("admin|1700000000").unwrap();
+        assert!(s.csrf.is_empty());
+    }
+
+    #[test]
+    fn malformed_session_is_rejected() {
+        assert!(Session::decode("").is_none());
+        assert!(Session::decode("admin|not-a-number|x").is_none());
+    }
 }

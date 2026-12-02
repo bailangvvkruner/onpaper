@@ -130,21 +130,48 @@ pub fn plain_text(md: &str) -> String {
         out.push(' ');
     }
     // 折叠链接语法：[text](url) -> text
+    //
+    // 必须是一趟线性扫描。旧写法每遇到一个 '[' 就从它开始往后找 ']'、再往后找 ')'，
+    // 一万个 '[' 就是一万次「扫到结尾」，O(N²)：管理员粘贴一段这种正文、
+    // 或者导入一个含这种正文的 ZIP，就能把 tokio worker 占死几十秒。
+    // 两个游标只前进不后退（失败时退回刚找到的 ']'，下一次立即命中），最坏 O(N)。
     let mut result = String::with_capacity(out.len());
     let chars: Vec<char> = out.chars().collect();
     let mut idx = 0;
+    let mut close_scan = 0; // [0, close_scan) 内已确认没有可用的 ']'
+    let mut paren_scan = 0; // 同上，针对 ')'
     while idx < chars.len() {
         if chars[idx] == '[' {
-            if let Some(close) = chars[idx..].iter().position(|c| *c == ']') {
-                let close = idx + close;
+            let mut s = close_scan.max(idx + 1);
+            let mut close = None;
+            while s < chars.len() {
+                if chars[s] == ']' {
+                    close = Some(s);
+                    break;
+                }
+                s += 1;
+            }
+            close_scan = s;
+            if let Some(close) = close {
                 if chars.get(close + 1) == Some(&'(') {
-                    if let Some(paren) = chars[close..].iter().position(|c| *c == ')') {
-                        let text: String = chars[idx + 1..close].iter().collect();
-                        result.push_str(&text);
-                        idx = close + paren + 1;
+                    let mut p = paren_scan.max(close + 1);
+                    let mut paren = None;
+                    while p < chars.len() {
+                        if chars[p] == ')' {
+                            paren = Some(p);
+                            break;
+                        }
+                        p += 1;
+                    }
+                    paren_scan = p;
+                    if let Some(paren) = paren {
+                        result.extend(&chars[idx + 1..close]);
+                        idx = paren + 1;
                         continue;
                     }
                 }
+                // 不是链接：游标退回到这个 ']'，后面的 '[' 可以原地复用它
+                close_scan = close;
             }
         }
         result.push(chars[idx]);
@@ -217,5 +244,31 @@ mod tests {
     #[test]
     fn excerpt_keeps_short_text_intact() {
         assert_eq!(excerpt_from("很短的一句。", 90), "很短的一句。");
+    }
+
+    #[test]
+    fn link_syntax_collapses_to_its_text() {
+        assert_eq!(plain_text("[文字](https://example.com) 后续"), "文字 后续");
+        // 没有闭合括号时原样保留，只是去掉了 Markdown 标记
+        assert_eq!(plain_text("[未闭合"), "[未闭合");
+    }
+
+    /// 旧实现每遇到一个 '[' 就把剩余部分扫一遍找 ']'，是 O(N²)：
+    /// 20 万个 '[' 足够把 worker 占死几十秒。这条测试就是它的回归防线。
+    #[test]
+    fn plain_text_stays_linear_on_bracket_storms() {
+        let storm = "[".repeat(200_000);
+        let started = std::time::Instant::now();
+        let out = plain_text(&storm);
+        let elapsed = started.elapsed();
+        assert_eq!(out.chars().count(), 200_000);
+        assert!(elapsed < std::time::Duration::from_secs(2), "耗时 {elapsed:?}");
+
+        // 另一种形态：'[' 与 '](' 都在，但永远凑不成链接
+        let tricky = "[a](".repeat(50_000);
+        let started = std::time::Instant::now();
+        let _ = plain_text(&tricky);
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(2), "耗时 {elapsed:?}");
     }
 }

@@ -8,11 +8,103 @@ use axum::http::HeaderMap;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-/// 界面语言
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// 界面语言。
+///
+/// 中文与英文的词条在 `TABLE` 里成对维护（后台也在其中）；
+/// 其余六种只覆盖访客看得到的部分，放在 `i18n_extra.rs`，缺词回落英文。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Lang {
     Zh,
     En,
+    Ja,
+    Ko,
+    Es,
+    Fr,
+    De,
+    Ru,
+}
+
+impl Lang {
+    /// 顺序即语言菜单里的顺序：中文在最前，因为站点默认中文。
+    pub const ALL: [Lang; 8] = [
+        Lang::Zh,
+        Lang::En,
+        Lang::Ja,
+        Lang::Ko,
+        Lang::Es,
+        Lang::Fr,
+        Lang::De,
+        Lang::Ru,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Lang::Zh => 0,
+            Lang::En => 1,
+            Lang::Ja => 2,
+            Lang::Ko => 3,
+            Lang::Es => 4,
+            Lang::Fr => 5,
+            Lang::De => 6,
+            Lang::Ru => 7,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Zh => "zh-CN",
+            Lang::En => "en",
+            Lang::Ja => "ja",
+            Lang::Ko => "ko",
+            Lang::Es => "es",
+            Lang::Fr => "fr",
+            Lang::De => "de",
+            Lang::Ru => "ru",
+        }
+    }
+
+    /// 按钮上那个很短的记号
+    pub fn short(self) -> &'static str {
+        match self {
+            Lang::Zh => "中",
+            Lang::En => "EN",
+            Lang::Ja => "日",
+            Lang::Ko => "한",
+            Lang::Es => "ES",
+            Lang::Fr => "FR",
+            Lang::De => "DE",
+            Lang::Ru => "RU",
+        }
+    }
+
+    /// 语言自己的名字，永远用这门语言写（不跟随界面语言翻译）
+    pub fn label(self) -> &'static str {
+        match self {
+            Lang::Zh => "中文",
+            Lang::En => "English",
+            Lang::Ja => "日本語",
+            Lang::Ko => "한국어",
+            Lang::Es => "Español",
+            Lang::Fr => "Français",
+            Lang::De => "Deutsch",
+            Lang::Ru => "Русский",
+        }
+    }
+
+    pub fn from_code(raw: &str) -> Option<Self> {
+        let value = raw.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "zh" | "zh-cn" | "zh-hans" | "zh-hant" | "cn" | "chinese" => Some(Lang::Zh),
+            "en" | "en-us" | "en-gb" | "english" => Some(Lang::En),
+            "ja" | "ja-jp" | "jp" | "japanese" => Some(Lang::Ja),
+            "ko" | "ko-kr" | "kr" | "korean" => Some(Lang::Ko),
+            "es" | "es-es" | "es-419" | "spanish" => Some(Lang::Es),
+            "fr" | "fr-fr" | "french" => Some(Lang::Fr),
+            "de" | "de-de" | "german" => Some(Lang::De),
+            "ru" | "ru-ru" | "russian" => Some(Lang::Ru),
+            _ => None,
+        }
+    }
 }
 
 /// 语言选择的 Cookie 名
@@ -30,29 +122,6 @@ pub fn current() -> Option<Lang> {
 }
 
 impl Lang {
-    pub fn code(self) -> &'static str {
-        match self {
-            Lang::Zh => "zh-CN",
-            Lang::En => "en",
-        }
-    }
-
-    pub fn short(self) -> &'static str {
-        match self {
-            Lang::Zh => "中",
-            Lang::En => "EN",
-        }
-    }
-
-    pub fn from_code(raw: &str) -> Option<Self> {
-        let value = raw.trim().to_ascii_lowercase();
-        match value.as_str() {
-            "zh" | "zh-cn" | "zh-hans" | "zh-hant" | "cn" | "chinese" => Some(Lang::Zh),
-            "en" | "en-us" | "en-gb" | "english" => Some(Lang::En),
-            _ => None,
-        }
-    }
-
     /// 从 Accept-Language 里挑一门支持的语言：按 q 值排序后取第一个认识的。
     ///
     /// 当前**没有**接进默认判定：产品要求「默认中文、访客手动切换」，
@@ -425,14 +494,56 @@ fn map() -> &'static HashMap<&'static str, Entry> {
     MAP.get_or_init(|| TABLE.iter().map(|(key, entry)| (*key, *entry)).collect())
 }
 
-/// 取一条文案。缺词时返回一个显眼的占位，方便发现漏翻。
+/// 六种补充语言：语言 → (key → 文案)，第一次用到时建表。
+fn extra(lang: Lang) -> Option<&'static HashMap<&'static str, &'static str>> {
+    static MAP: OnceLock<HashMap<Lang, HashMap<&'static str, &'static str>>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let tables: [(Lang, &'static [crate::i18n_extra::Row]); 6] = [
+            (Lang::Ja, crate::i18n_extra::JA),
+            (Lang::Ko, crate::i18n_extra::KO),
+            (Lang::Es, crate::i18n_extra::ES),
+            (Lang::Fr, crate::i18n_extra::FR),
+            (Lang::De, crate::i18n_extra::DE),
+            (Lang::Ru, crate::i18n_extra::RU),
+        ];
+        let mut out = HashMap::with_capacity(8);
+        for (lang, rows) in tables {
+            let mut one = HashMap::with_capacity(rows.len());
+            for (key, value) in rows {
+                one.insert(*key, *value);
+            }
+            out.insert(lang, one);
+        }
+        out
+    })
+    .get(&lang)
+}
+
+/// 取一条文案。
+///
+/// 中文/英文走主表；其余语言先查自己的表，缺词回落英文（后台文案就是这样），
+/// 再缺才回落中文。真的一条都没有时返回一个显眼的占位，方便发现漏翻。
 pub fn t(lang: Lang, key: &str) -> &'static str {
-    match map().get(key) {
-        Some((zh, en)) => match lang {
-            Lang::Zh => zh,
-            Lang::En => en,
+    match lang {
+        Lang::Zh | Lang::En => match map().get(key) {
+            Some((zh, en)) => {
+                if lang == Lang::Zh {
+                    zh
+                } else {
+                    en
+                }
+            }
+            None => "⋯",
         },
-        None => "⋯",
+        _ => {
+            if let Some(hit) = extra(lang).and_then(|m| m.get(key)) {
+                return hit;
+            }
+            match map().get(key) {
+                Some((_, en)) => en,
+                None => "⋯",
+            }
+        }
     }
 }
 
@@ -451,12 +562,55 @@ mod tests {
     #[test]
     fn unknown_key_falls_back_to_a_placeholder() {
         assert_eq!(t(Lang::Zh, "no.such.key"), "⋯");
+        assert_eq!(t(Lang::Ja, "no.such.key"), "⋯");
     }
 
     #[test]
     fn language_tags_are_recognised() {
         assert_eq!(Lang::from_code("zh-CN"), Some(Lang::Zh));
         assert_eq!(Lang::from_code("en-US"), Some(Lang::En));
-        assert_eq!(Lang::from_code("fr"), None);
+        assert_eq!(Lang::from_code("ja"), Some(Lang::Ja));
+        assert_eq!(Lang::from_code("de-DE"), Some(Lang::De));
+        assert_eq!(Lang::from_code("ru"), Some(Lang::Ru));
+        assert_eq!(Lang::from_code("tlh"), None);
+        for lang in Lang::ALL {
+            assert_eq!(Lang::from_code(lang.code()), Some(lang), "{:?}", lang.code());
+        }
+    }
+
+    /// 六种补充语言必须覆盖**全部前台词条**，一条不落。
+    /// 后台（admin.*）不要求：那是站长自己看的，缺词回落英文。
+    #[test]
+    fn every_language_covers_frontend() {
+        let front: Vec<&str> = TABLE
+            .iter()
+            .map(|(k, _)| *k)
+            .filter(|k| !k.starts_with("admin."))
+            .collect();
+        for lang in [Lang::Ja, Lang::Ko, Lang::Es, Lang::Fr, Lang::De, Lang::Ru] {
+            let table = extra(lang).expect("补充语言表缺失");
+            for key in &front {
+                assert!(table.contains_key(key), "{:?} 缺少词条 {key}", lang);
+            }
+            assert_eq!(table.len(), front.len(), "{:?} 有多余词条", lang);
+        }
+    }
+
+    /// 补充表里不能出现主表没有的键：那说明键名写错了，永远不会被查到。
+    #[test]
+    fn extra_tables_use_known_keys() {
+        for lang in [Lang::Ja, Lang::Ko, Lang::Es, Lang::Fr, Lang::De, Lang::Ru] {
+            for (key, value) in extra(lang).expect("补充语言表缺失") {
+                assert!(map().contains_key(key), "{:?} 出现未知键 {key}", lang);
+                assert!(!value.trim().is_empty(), "{:?} 的 {key} 是空串", lang);
+            }
+        }
+    }
+
+    /// 没有译文的词条应当安静地回落到英文，而不是抛错或显示占位符。
+    #[test]
+    fn missing_admin_string_falls_back_to_english() {
+        let key = "admin.tagline";
+        assert_eq!(t(Lang::Ja, key), t(Lang::En, key));
     }
 }

@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
 use axum::body::Body;
@@ -48,8 +48,22 @@ fn pick_encoding(headers: &HeaderMap) -> &'static str {
         Some(v) => v,
         None => return "identity",
     };
-    let mut br = false;
-    let mut gzip = false;
+    // 浏览器实际发出来的就这几种，先做常数次比较，省掉 split 与浮点解析
+    match raw.trim() {
+        "gzip" => return "gzip",
+        "br" => return "br",
+        "identity" | "" => return "identity",
+        "gzip, deflate" => return "gzip",
+        "gzip, deflate, br" | "gzip, br" | "br, gzip" | "gzip, deflate, br, zstd" => return "br",
+        _ => {}
+    }
+
+    // 完整解析：按 q 值取**偏好最高**的那个。
+    // 旧写法只判断「出现过」，于是 `gzip;q=1.0, br;q=0.1` 也会选 br ——
+    // 声明了偏好却被无视，慢的一方反而赢。
+    let mut br_q = 0.0f32;
+    let mut gzip_q = 0.0f32;
+    let mut star_q = 0.0f32;
     for part in raw.split(',') {
         let mut pieces = part.trim().split(';');
         let name = pieces.next().unwrap_or("").trim();
@@ -63,14 +77,18 @@ fn pick_encoding(headers: &HeaderMap) -> &'static str {
             continue;
         }
         match name {
-            "br" => br = true,
-            "gzip" => gzip = true,
+            "br" => br_q = br_q.max(q),
+            "gzip" => gzip_q = gzip_q.max(q),
+            "*" => star_q = star_q.max(q),
             _ => {}
         }
     }
-    if br {
+    let br = if br_q > 0.0 { br_q } else { star_q };
+    let gzip = if gzip_q > 0.0 { gzip_q } else { star_q };
+    // 打平时选 br：同样的内容它比 gzip 小一截
+    if br > 0.0 && br >= gzip {
         "br"
-    } else if gzip {
+    } else if gzip > 0.0 {
         "gzip"
     } else {
         "identity"
@@ -146,7 +164,10 @@ pub struct CachedPage {
     /// 太小的页面不做预压缩；此时必须回退 identity，否则会声明 gzip 却发原文
     compressed: bool,
     cache_control: &'static str,
-    content_type: &'static str,
+    /// 三种编码下的完整响应头，构造时一次算好。
+    /// 命中路径原本要做 4 次 `HeaderMap::insert`（每次哈希 + 值校验 + 可能的扩容），
+    /// 现在只做一次 `HeaderMap::clone`（一次分配 + 连续拷贝）。
+    headers: [HeaderMap; 3],
 }
 
 impl CachedPage {
@@ -169,9 +190,24 @@ impl CachedPage {
             (identity.clone(), identity.clone())
         };
         let etag = etag_of(&identity);
+        let etag_value = HeaderValue::from_str(&etag)
+            .unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
+        let headers = {
+            let build = |encoding: Option<&'static str>| {
+                let mut h = HeaderMap::with_capacity(5);
+                h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                h.insert(header::ETAG, etag_value.clone());
+                h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+                h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                if let Some(e) = encoding {
+                    h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(e));
+                }
+                h
+            };
+            [build(None), build(Some("br")), build(Some("gzip"))]
+        };
         Self {
-            etag_value: HeaderValue::from_str(&etag)
-                .unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
+            etag_value,
             etag,
             modified,
             identity,
@@ -179,7 +215,7 @@ impl CachedPage {
             gzip,
             compressed,
             cache_control,
-            content_type,
+            headers,
         }
     }
 
@@ -202,76 +238,150 @@ impl CachedPage {
         }
 
         let encoding = if self.compressed { pick_encoding(headers) } else { "identity" };
-        let body = match encoding {
-            "br" => self.br.clone(),
-            "gzip" => self.gzip.clone(),
-            _ => self.identity.clone(),
+        let (body, tmpl) = match encoding {
+            "br" => (self.br.clone(), &self.headers[1]),
+            "gzip" => (self.gzip.clone(), &self.headers[2]),
+            _ => (self.identity.clone(), &self.headers[0]),
         };
 
         let mut res = Response::new(Body::from(body));
         *res.status_mut() = status;
-        let h = res.headers_mut();
-        // 五个头一次分配到位，省掉 HeaderMap 的两次扩容
-        h.reserve(5);
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(self.content_type));
-        h.insert(header::ETAG, self.etag_value.clone());
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static(self.cache_control));
-        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-        if encoding != "identity" {
-            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
-        }
+        *res.headers_mut() = tmpl.clone();
         res
     }
 }
 
 type PageMap = HashMap<String, Arc<CachedPage>, FastHash>;
 
-/// 读路径完全无锁：命中时只做一次原子装载 + 一次哈希查找。
-/// 写路径（渲染新页面）用互斥量串行化，避免并发渲染互相覆盖。
-pub struct PageCache {
+/// 分片数。16 片意味着一次写入只需复制 1/16 的表，
+/// 而读路径依然是「一次原子装载 + 一次哈希查找」，没有锁。
+const CACHE_SHARDS: usize = 16;
+
+/// singleflight 用的构建锁数量：按 key 取模，固定大小，
+/// 不会像 `HashMap<String, Mutex>` 那样被随机键撑爆内存。
+const BUILD_LOCKS: usize = 64;
+
+struct Shard {
     map: arc_swap::ArcSwap<PageMap>,
     write: Mutex<()>,
+}
+
+/// 读路径完全无锁：命中时只做一次原子装载 + 一次哈希查找。
+/// 写路径（渲染新页面）按 key 分片串行化。
+///
+/// 早先是**一张表一把锁**：每次 insert 都把整张表 clone 一遍再换上去，
+/// 缓存里几百个页面时一次渲染要多复制几百个 Arc，还把全部写者串成一队。
+/// 分片之后复制量降到 1/16，不同分片之间也不再互相等待。
+pub struct PageCache {
+    shards: Box<[Shard]>,
+    /// per-key singleflight：未命中时先按 key 拿构建锁，再双检缓存。
+    /// 于是改稿 / 清缓存后涌进来的 N 个请求，只有一个真正渲染 + 压缩，
+    /// 其余等锁释放后直接命中，不再重复烧 CPU。
+    build_locks: Box<[Mutex<()>]>,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
 }
 
 impl PageCache {
     pub fn new() -> Arc<Self> {
+        let shards: Vec<Shard> = (0..CACHE_SHARDS)
+            .map(|_| Shard {
+                map: arc_swap::ArcSwap::from_pointee(PageMap::default()),
+                write: Mutex::new(()),
+            })
+            .collect();
+        let build_locks: Vec<Mutex<()>> = (0..BUILD_LOCKS).map(|_| Mutex::new(())).collect();
         Arc::new(Self {
-            map: arc_swap::ArcSwap::from_pointee(PageMap::default()),
-            write: Mutex::new(()),
+            shards: shards.into_boxed_slice(),
+            build_locks: build_locks.into_boxed_slice(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         })
     }
 
+    #[inline]
+    fn shard_of(&self, key: &str) -> &Shard {
+        // 缓存键只有几十字节，且 `HashMap::get` 内部本来就会再算一次完整哈希。
+        // 分片只需要「够散」而不需要抗碰撞，用首/尾字节 + 长度几次整数运算就够，
+        // 省掉命中路径上一整轮 FxHash。
+        let b = key.as_bytes();
+        let mut x = b.len();
+        if let Some(&first) = b.first() {
+            x = x.wrapping_mul(31).wrapping_add(first as usize);
+        }
+        if let Some(&last) = b.last() {
+            x = x.wrapping_mul(31).wrapping_add(last as usize);
+        }
+        &self.shards[x & (CACHE_SHARDS - 1)]
+    }
+
     pub fn len(&self) -> usize {
-        self.map.load().len()
+        self.shards.iter().map(|s| s.map.load().len()).sum()
     }
 
     /// 命中计数版本（对外服务）
+    #[inline]
     pub fn get(&self, key: &str, headers: &HeaderMap) -> Option<Response> {
-        let map = self.map.load();
-        let page = map.get(key)?;
+        // 先把 Arc 取出来再释放装载守卫，避免守卫在 respond 期间一直占着
+        let page = self.shard_of(key).map.load().get(key)?.clone();
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(page.respond(headers))
     }
 
+    /// singleflight 的锁：与分片表用同一套廉价 key 散列，只是取模不同。
+    #[inline]
+    fn build_lock(&self, key: &str) -> &Mutex<()> {
+        let b = key.as_bytes();
+        let mut x = b.len().wrapping_mul(131);
+        for &c in b.iter().take(32) {
+            x = x.wrapping_mul(33).wrapping_add(c as usize);
+        }
+        &self.build_locks[x & (BUILD_LOCKS - 1)]
+    }
+
+    /// 命中直接返回；未命中时同一个 key 只执行一次 `build`。
+    /// 返回 `None` 表示构建失败（由调用方决定如何出错误页）。
+    pub fn get_or_build<F>(&self, key: &str, headers: &HeaderMap, build: F) -> Option<Response>
+    where
+        F: FnOnce() -> Option<Arc<CachedPage>>,
+    {
+        if let Some(res) = self.get(key, headers) {
+            return Some(res);
+        }
+        // 锁被污染时（构建线程 panic）照样继续，不能让一个 panic 卡死整个键
+        let _guard = match self.build_lock(key).lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // 双检：等锁的这段时间里，前一个构建者可能已经把页面放好了
+        if let Some(res) = self.get(key, headers) {
+            return Some(res);
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let page = build()?;
+        let res = page.respond(headers);
+        self.insert(key.to_string(), page);
+        Some(res)
+    }
+
     /// 静默读取（404 这类不该计入命中率的页面）
     pub fn peek(&self, key: &str) -> Option<Arc<CachedPage>> {
-        self.map.load().get(key).cloned()
+        self.shard_of(key).map.load().get(key).cloned()
     }
 
     pub fn insert(&self, key: String, page: Arc<CachedPage>) {
-        let _guard = self.write.lock();
-        let mut next = (**self.map.load()).clone();
+        let shard = self.shard_of(&key);
+        let _guard = shard.write.lock();
+        let mut next = (**shard.map.load()).clone();
         next.insert(key, page);
-        self.map.store(Arc::new(next));
+        shard.map.store(Arc::new(next));
     }
 
     pub fn clear(&self) {
-        let _guard = self.write.lock();
-        self.map.store(Arc::new(PageMap::default()));
+        for shard in self.shards.iter() {
+            let _guard = shard.write.lock();
+            shard.map.store(Arc::new(PageMap::default()));
+        }
     }
 
     pub fn stats(&self) -> (u64, u64, usize) {
@@ -280,6 +390,61 @@ impl PageCache {
             self.misses.load(Ordering::Relaxed),
             self.len(),
         )
+    }
+}
+
+/* --------------------------- 搜索页缓存 --------------------------- */
+
+/// 搜索页的键是访客随手输入的词，**不能**直接塞进 `PageCache`：
+/// 那是无界的，一个爬虫换着关键词刷就能把内存顶到天花板。
+/// 这里给一个固定容量的 LRU，满了就淘汰最久没被问过的那个词。
+pub struct SearchCache {
+    cap: usize,
+    inner: Mutex<(VecDeque<String>, HashMap<String, Arc<CachedPage>, FastHash>)>,
+}
+
+impl SearchCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            inner: Mutex::new((VecDeque::new(), HashMap::default())),
+        }
+    }
+
+    pub fn get(&self, key: &str, headers: &HeaderMap) -> Option<Response> {
+        let mut guard = self.inner.lock().ok()?;
+        let (order, map) = &mut *guard;
+        let page = map.get(key)?.clone();
+        // 命中即提到队尾，保证淘汰的永远是最冷的那个词
+        if let Some(pos) = order.iter().position(|k| k == key) {
+            if let Some(k) = order.remove(pos) {
+                order.push_back(k);
+            }
+        }
+        drop(guard);
+        Some(page.respond(headers))
+    }
+
+    pub fn put(&self, key: String, page: Arc<CachedPage>) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let (order, map) = &mut *guard;
+        if map.insert(key.clone(), page).is_none() {
+            order.push_back(key);
+        }
+        while order.len() > self.cap {
+            match order.pop_front() {
+                Some(old) => {
+                    map.remove(&old);
+                }
+                None => break,
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.1.len()).unwrap_or(0)
     }
 }
 
@@ -405,27 +570,42 @@ fn collect_assets(root: &Path, dir: &Path, map: &mut HashMap<String, Asset>) -> 
 
 /* ---------------------------- 模板 ---------------------------- */
 
-/// 一门语言一套模板环境：`t` 在环境里绑定到那门语言，
-/// 模板不必在每个调用点传语言，渲染时按请求选环境即可。
+/// 语言菜单的一项。`active` 由当前环境所属的语言决定。
+#[derive(serde::Serialize)]
+struct LangOption {
+    code: &'static str,
+    label: &'static str,
+    short: &'static str,
+    active: bool,
+}
+
+/// 一门语言一套模板环境：`t` 在环境里绑定到那门语言。
+///
+/// **按需构建**：八门语言一次性全编译，等于把八份模板 AST 常驻内存，
+/// 而实际流量几乎只落在「站点默认语言 + 英文」上。改成 `OnceLock` 后
+/// 预热构建两门，其余六门等第一次有人切换过去才编译，内存与启动时间都省下来。
 pub struct Envs {
-    zh: Environment<'static>,
-    en: Environment<'static>,
+    /// 下标就是 `Lang::index()`
+    slots: [OnceLock<Environment<'static>>; 8],
+    dir: PathBuf,
 }
 
 impl Envs {
     pub fn of(&self, lang: crate::i18n::Lang) -> &Environment<'static> {
-        match lang {
-            crate::i18n::Lang::Zh => &self.zh,
-            crate::i18n::Lang::En => &self.en,
-        }
+        self.slots[lang.index()].get_or_init(|| {
+            build_env(&self.dir, lang)
+                .unwrap_or_else(|e| panic!("模板环境构建失败 ({:?}): {e:#}", lang))
+        })
     }
 }
 
 pub fn templates(dir: &PathBuf) -> Result<Envs> {
-    Ok(Envs {
-        zh: build_env(dir, crate::i18n::Lang::Zh)?,
-        en: build_env(dir, crate::i18n::Lang::En)?,
-    })
+    // 启动时先验证目录，之后按需构建就不会再因路径问题失败
+    if !dir.is_dir() {
+        return Err(anyhow!("模板目录不存在: {}", dir.display()));
+    }
+    let slots: [OnceLock<Environment<'static>>; 8] = std::array::from_fn(|_| OnceLock::new());
+    Ok(Envs { slots, dir: dir.clone() })
 }
 
 fn build_env(dir: &PathBuf, lang: crate::i18n::Lang) -> Result<Environment<'static>> {
@@ -457,14 +637,19 @@ fn build_env(dir: &PathBuf, lang: crate::i18n::Lang) -> Result<Environment<'stat
     });
     env.add_global("lang", lang.code());
     env.add_global("lang_short", lang.short());
-    env.add_global("lang_next", match lang {
-        crate::i18n::Lang::Zh => "en",
-        crate::i18n::Lang::En => "zh-CN",
-    });
-    env.add_global("lang_next_label", match lang {
-        crate::i18n::Lang::Zh => "EN",
-        crate::i18n::Lang::En => "中文",
-    });
+    // 语言菜单：每门语言自己的名字，当前这门打上 active
+    let langs: Vec<minijinja::Value> = crate::i18n::Lang::ALL
+        .iter()
+        .map(|&l| {
+            minijinja::Value::from_serialize(LangOption {
+                code: l.code(),
+                label: l.label(),
+                short: l.short(),
+                active: l == lang,
+            })
+        })
+        .collect();
+    env.add_global("langs", langs);
     env.add_filter("striptags", |value: String| -> String {
         strip_tags(&value)
     });
@@ -540,22 +725,18 @@ pub fn cached(
     headers: &HeaderMap,
     build: impl FnOnce() -> Result<(String, i64, &'static str)>,
 ) -> Response {
-    if let Some(res) = st.cache.get(key, headers) {
-        return res;
-    }
-    st.cache.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    match build() {
+    if let Some(res) = st.cache.get_or_build(key, headers, || match build() {
         Ok((html, modified, cache_control)) => {
-            let page = Arc::new(CachedPage::new(html, modified, cache_control));
-            let res = page.respond(headers);
-            st.cache.insert(key.to_string(), page);
-            res
+            Some(Arc::new(CachedPage::new(html, modified, cache_control)))
         }
         Err(err) => {
             tracing::error!("渲染失败 {key}: {err:#}");
-            error_page(StatusCode::INTERNAL_SERVER_ERROR, "服务器内部错误")
+            None
         }
+    }) {
+        return res;
     }
+    error_page(StatusCode::INTERNAL_SERVER_ERROR, "服务器内部错误")
 }
 
 pub fn html_response(html: String, cache_control: &'static str) -> Response {
@@ -661,5 +842,86 @@ mod tests {
         let page = CachedPage::new("ok".to_string(), 0, "no-cache");
         let res = page.respond(&accept("br"));
         assert!(res.headers().get(header::CONTENT_ENCODING).is_none());
+    }
+
+    /// 32 个请求同时撞上一个空缓存：只允许渲染一次。
+    /// 旧实现没有 singleflight，这里会渲染 32 遍（含 32 次 brotli + gzip）。
+    #[test]
+    fn singleflight_builds_only_once_under_a_stampede() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::Barrier;
+        use std::time::Duration;
+
+        const N: usize = 32;
+        let cache = PageCache::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(N));
+        let mut handles = Vec::with_capacity(N);
+        for _ in 0..N {
+            let cache = cache.clone();
+            let calls = calls.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                cache.get_or_build("index:1", &HeaderMap::new(), || {
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    // 故意放大构建窗口，确保所有线程都撞进 miss 分支
+                    std::thread::sleep(Duration::from_millis(25));
+                    Some(Arc::new(CachedPage::new(
+                        "<p>首页内容</p>".repeat(200),
+                        0,
+                        "public, max-age=60",
+                    )))
+                })
+            }));
+        }
+        for h in handles {
+            assert!(h.join().unwrap().is_some());
+        }
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        // 后续全部命中，miss 只记了一次
+        assert_eq!(cache.misses.load(Ordering::Relaxed), 1);
+    }
+
+    /// 不同 key 不该全被同一把构建锁串成一队（64 把锁按 key 散列）。
+    #[test]
+    fn build_locks_are_spread_across_keys() {
+        let cache = PageCache::new();
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..128 {
+            seen.insert(cache.build_lock(&format!("post:{i}")) as *const Mutex<()>);
+        }
+        assert!(seen.len() > 1, "所有 key 都落到同一把锁上了");
+    }
+
+    /// 预构建的头模板必须覆盖三种编码，且命中路径不再遗漏 Vary。
+    #[test]
+    fn header_templates_cover_all_encodings() {
+        let page = CachedPage::new("<p>正文</p>".repeat(200), 0, "public, max-age=60");
+        for (enc, expect) in [("identity", None), ("br", Some("br")), ("gzip", Some("gzip"))] {
+            let res = page.respond(&accept(enc));
+            let h = res.headers();
+            assert_eq!(h.get(header::CONTENT_TYPE).unwrap(), "text/html; charset=utf-8");
+            assert_eq!(h.get(header::VARY).unwrap(), "Accept-Encoding");
+            assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "public, max-age=60");
+            assert!(h.get(header::ETAG).is_some());
+            assert_eq!(h.get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap()), expect);
+        }
+    }
+
+    /// q 值是「偏好」，不是「出现过」。旧实现只要出现过 br 就选 br，
+    /// 于是 `gzip;q=1.0, br;q=0.1` 也会被无视偏好压成 br。
+    #[test]
+    fn honours_quality_values() {
+        assert_eq!(pick_encoding(&accept("gzip;q=1.0, br;q=0.2")), "gzip");
+        assert_eq!(pick_encoding(&accept("br;q=0.2, gzip;q=1.0")), "gzip");
+        assert_eq!(pick_encoding(&accept("br;q=1.0, gzip;q=0.2")), "br");
+        assert_eq!(pick_encoding(&accept("br;q=0, gzip")), "gzip");
+        assert_eq!(pick_encoding(&accept("br;q=0")), "identity");
+        assert_eq!(pick_encoding(&accept("*")), "br");
+        // 浏览器真实发出来的那几种走快路径
+        assert_eq!(pick_encoding(&accept("gzip, deflate, br")), "br");
+        assert_eq!(pick_encoding(&accept("gzip, deflate")), "gzip");
+        assert_eq!(pick_encoding(&accept("identity")), "identity");
     }
 }

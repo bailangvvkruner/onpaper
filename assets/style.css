@@ -858,6 +858,11 @@ button {
   font-variant-numeric: tabular-nums;
 }
 
+/* 浏览量由脚本回填，数字沿用正文的常规字重，不要变粗 */
+.post-meta [data-views-n] {
+  font-weight: inherit;
+}
+
 .post-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 232px;
@@ -2108,12 +2113,17 @@ html.is-locked body {
    ============================================================ */
 
 /* 语言切换：和主题按钮同一套胶囊语言，略宽一点放得下两个字母 */
-.site-nav > a.lang-toggle {
+/* 语言菜单：<details> 展开，不需要脚本，也不吃 CSP */
+.site-nav .lang-menu {
+  position: relative;
+  margin-left: 4px;
+}
+
+.site-nav .lang-toggle {
   display: inline-grid;
   place-items: center;
   min-width: 36px;
   height: 34px;
-  margin-left: 4px;
   padding: 0 10px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--glass-border);
@@ -2122,23 +2132,75 @@ html.is-locked body {
   font-size: 0.71rem;
   font-weight: 600;
   letter-spacing: 0.06em;
-  text-decoration: none;
+  cursor: pointer;
+  list-style: none;
   transition: transform 0.25s var(--ease), background 0.2s, color 0.2s, box-shadow 0.25s;
 }
 
-.site-nav > a.lang-toggle:hover {
+.site-nav .lang-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.site-nav .lang-menu[open] > .lang-toggle,
+.site-nav .lang-toggle:hover {
   transform: translateY(-1px);
   color: var(--accent-ink);
   background: rgba(255, 255, 255, 0.72);
   box-shadow: 0 8px 18px -12px rgba(48, 38, 26, 0.55), var(--glass-sheen);
 }
 
-[data-theme="dark"] .site-nav > a.lang-toggle {
+[data-theme="dark"] .site-nav .lang-toggle {
   background: rgba(255, 255, 255, 0.06);
 }
 
-[data-theme="dark"] .site-nav > a.lang-toggle:hover {
+[data-theme="dark"] .site-nav .lang-menu[open] > .lang-toggle,
+[data-theme="dark"] .site-nav .lang-toggle:hover {
   background: rgba(255, 255, 255, 0.14);
+}
+
+.site-nav .lang-list {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 40;
+  display: grid;
+  gap: 2px;
+  min-width: 138px;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  border-radius: 14px;
+  border: 1px solid var(--glass-edge);
+  background: var(--glass-strong);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  box-shadow: var(--shadow-md);
+}
+
+.site-nav .lang-list a {
+  display: block;
+  padding: 7px 10px;
+  border-radius: 9px;
+  color: var(--ink-2);
+  font-size: 0.82rem;
+  line-height: 1.2;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.site-nav .lang-list a:hover {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.site-nav .lang-list a[aria-current] {
+  color: var(--accent-ink);
+  font-weight: 600;
+  background: var(--accent-soft);
+}
+
+[data-theme="dark"] .site-nav .lang-list {
+  background: rgba(38, 34, 29, 0.92);
 }
 
 /* 玻璃面上掠过的一道柔光：纯 transform，合成层完成，不触发布局与重绘 */

@@ -170,22 +170,25 @@ pub async fn require_admin(State(st): State<AppState>, mut req: Request, next: N
     }
 }
 
-fn csrf_ok(headers: &HeaderMap, token: &str) -> bool {
-    match security::cookie_value(headers, CSRF_COOKIE) {
-        Some(cookie) if !cookie.is_empty() => security::constant_time_eq(&cookie, token),
-        _ => false,
+/// 本次请求该用的 CSRF 令牌。
+///
+/// 已登录 → 会话里绑定的那一个。令牌与 op_session（HttpOnly）绑定，
+/// 所以「在子域写一个自己知道值的 Cookie」这种投毒手法不再成立。
+/// 未登录（登录页自身）→ 退回 Cookie 双提交，这一页还没有会话可用。
+fn csrf_from(st: &AppState, headers: &HeaderMap) -> String {
+    if let Some(token) = security::cookie_value(headers, SESSION_COOKIE) {
+        if let Some(session) = st.sessions.get(&token) {
+            if !session.csrf.is_empty() {
+                return session.csrf;
+            }
+        }
     }
-}
-
-fn csrf_from(headers: &HeaderMap) -> String {
     security::cookie_value(headers, CSRF_COOKIE).unwrap_or_default()
 }
 
-/// 取真实客户端 IP（转发头只在显式信任时采信，见 `guard::real_ip`）。
-/// 目前只有登录路径需要，保留成薄封装避免各处重复拼装。
-#[allow(dead_code)]
-fn client_ip(headers: &HeaderMap, addr: SocketAddr, trust_proxy: bool) -> String {
-    guard::real_ip(headers, addr, trust_proxy).to_string()
+fn csrf_ok(st: &AppState, headers: &HeaderMap, token: &str) -> bool {
+    let expected = csrf_from(st, headers);
+    !expected.is_empty() && security::constant_time_eq(&expected, token)
 }
 
 /// 后台语言从 context 里的 `lang` 读；缺省用站点默认语言。
@@ -232,7 +235,7 @@ pub async fn login_submit(
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    let ip = guard::real_ip(&headers, addr, st.cfg.trust_proxy);
+    let ip = guard::real_ip(&headers, addr, st.cfg.trust_proxy, st.cfg.trusted_hops);
     let key = ip.to_string();
     let data = st.data.load_full();
     let settings = &data.settings;
@@ -304,7 +307,12 @@ pub async fn login_submit(
             return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "登录失败，请稍后重试");
         }
     };
-    let csrf = security::random_hex(24);
+    // 必须与会话里绑定的那个值一致：csrf_ok 在已登录时只认 session.csrf，
+    // 这里若另发一个随机 Cookie，后台所有表单都会校验失败。
+    let csrf = st
+        .sessions
+        .csrf_of(&token)
+        .unwrap_or_else(|| security::random_hex(24));
     tracing::info!(target: "security", %ip, account = %username, "登录成功");
 
     let mut res = Redirect::to("/admin").into_response();
@@ -356,7 +364,7 @@ pub async fn logout(
     Form(form): Form<CsrfForm>,
 ) -> Response {
     // 退出同样是写操作：没有 CSRF 时，攻击者能用一张外部表单把管理员踢下线
-    if !csrf_ok(&headers, &form._csrf) {
+    if !csrf_ok(&st, &headers, &form._csrf) {
         return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
     }
     let mut res = Redirect::to("/admin/login").into_response();
@@ -375,7 +383,7 @@ pub async fn dashboard(
     Extension(auth): Extension<AdminUser>,
 ) -> Response {
     let user = auth.username;
-    let csrf = csrf_from(&headers);
+    let csrf = csrf_from(&st, &headers);
     let data = st.data.load_full();
     let (hits, misses, entries) = st.cache.stats();
     let hit_rate = if hits + misses > 0 { (hits * 100) / (hits + misses) } else { 0 };
@@ -458,7 +466,7 @@ pub async fn posts_list(
     Query(q): Query<ListQuery>,
 ) -> Response {
     let user = auth.username;
-    let csrf = csrf_from(&headers);
+    let csrf = csrf_from(&st, &headers);
     let data = st.data.load_full();
     let filter = q.status.clone().unwrap_or_default();
 
@@ -506,7 +514,7 @@ pub async fn post_new(
     Extension(auth): Extension<AdminUser>,
 ) -> Response {
     let user = auth.username;
-    let csrf = csrf_from(&headers);
+    let csrf = csrf_from(&st, &headers);
     let data = st.data.load_full();
     admin_page(
         &st,
@@ -534,7 +542,7 @@ pub async fn post_edit(
     Query(q): Query<OkQuery>,
 ) -> Response {
     let user = auth.username;
-    let csrf = csrf_from(&headers);
+    let csrf = csrf_from(&st, &headers);
     let data = st.data.load_full();
     let post = match data.by_id.get(&id) {
         Some(p) => p.clone(),
@@ -567,7 +575,7 @@ pub async fn post_edit(
 }
 
 pub async fn post_save(State(st): State<AppState>, headers: HeaderMap, Form(form): Form<PostForm>) -> Response {
-    if !csrf_ok(&headers, &form._csrf) {
+    if !csrf_ok(&st, &headers, &form._csrf) {
         tracing::warn!(target: "security", "文章保存 CSRF 校验失败");
         return render::error_page(StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试");
     }
@@ -648,7 +656,7 @@ pub async fn post_save(State(st): State<AppState>, headers: HeaderMap, Form(form
         tracing::error!("保存文章失败: {err:#}");
         return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
     }
-    st.reload();
+    st.reload().await;
 
     Redirect::to(&format!("/admin/posts/{}/edit?ok=1", post.id)).into_response()
 }
@@ -659,7 +667,7 @@ pub async fn post_delete(
     Path(id): Path<String>,
     Form(form): Form<PostForm>,
 ) -> Response {
-    if !csrf_ok(&headers, &form._csrf) {
+    if !csrf_ok(&st, &headers, &form._csrf) {
         return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
     }
     if let Ok(Some(post)) = st.store.get_post(&id) {
@@ -667,7 +675,7 @@ pub async fn post_delete(
             tracing::error!("删除文章失败: {err:#}");
         }
     }
-    st.reload();
+    st.reload().await;
     Redirect::to("/admin/posts").into_response()
 }
 
@@ -679,7 +687,7 @@ pub async fn preview(
     headers: HeaderMap,
     Form(form): Form<PreviewForm>,
 ) -> Response {
-    if !csrf_ok(&headers, &form._csrf) {
+    if !csrf_ok(&st, &headers, &form._csrf) {
         return render::error_page(StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试");
     }
     if form.content.len() > MAX_CONTENT {
@@ -704,7 +712,7 @@ pub async fn settings_page(
     Query(q): Query<OkQuery>,
 ) -> Response {
     let user = auth.username;
-    let csrf = csrf_from(&headers);
+    let csrf = csrf_from(&st, &headers);
     let data = st.data.load_full();
     // 站点地址写成裸 IP 就等于把源站坐标公开（挂 CDN 后还能被直接绕过）
     let base_url_is_ip = host_of(&data.settings.base_url)
@@ -736,7 +744,7 @@ fn host_of(url: &str) -> Option<String> {
 }
 
 pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(form): Form<SettingsForm>) -> Response {
-    if !csrf_ok(&headers, &form._csrf) {
+    if !csrf_ok(&st, &headers, &form._csrf) {
         tracing::warn!(target: "security", "设置保存 CSRF 校验失败");
         return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
     }
@@ -767,7 +775,7 @@ pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(
         tracing::error!("保存设置失败: {err:#}");
         return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
     }
-    st.reload();
+    st.reload().await;
     let mut res = redirect_with("/admin/settings", "1");
     // 访客的 Cookie 优先级高于站点默认。站长刚改完默认语言却看不到变化，
     // 多半是自己以前点过切换、Cookie 还压着——顺手把这次改动同步到自己身上。
@@ -826,7 +834,7 @@ pub async fn password_save(
     Extension(auth): Extension<AdminUser>,
     Form(form): Form<PasswordForm>,
 ) -> Response {
-    if !csrf_ok(&headers, &form._csrf) {
+    if !csrf_ok(&st, &headers, &form._csrf) {
         return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
     }
     let username = auth.username;
@@ -881,7 +889,7 @@ pub async fn upload(
         .get("x-csrf-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let mut verified = csrf_ok(&headers, header_token);
+    let mut verified = csrf_ok(&st, &headers, header_token);
     let mut saved: Vec<serde_json::Value> = Vec::new();
     let mut fields = 0usize;
 
@@ -894,7 +902,7 @@ pub async fn upload(
         let name = field.name().unwrap_or("").to_string();
         if name == "_csrf" {
             let token = field.text().await.unwrap_or_default();
-            if csrf_ok(&headers, &token) {
+            if csrf_ok(&st, &headers, &token) {
                 verified = true;
             }
             continue;
@@ -1065,7 +1073,7 @@ pub async fn media_page(
     Extension(auth): Extension<AdminUser>,
 ) -> Response {
     let user = auth.username;
-    let csrf = csrf_from(&headers);
+    let csrf = csrf_from(&st, &headers);
     let data = st.data.load_full();
     let items = st.media.list();
     let used: Vec<serde_json::Value> = items
@@ -1119,7 +1127,7 @@ pub async fn media_delete(
     headers: HeaderMap,
     Form(form): Form<MediaDeleteForm>,
 ) -> Response {
-    if !csrf_ok(&headers, &form._csrf) {
+    if !csrf_ok(&st, &headers, &form._csrf) {
         return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
     }
     let Some(rel) = media::safe_rel_path(&form.path) else {
@@ -1159,7 +1167,7 @@ pub async fn import_page(
         context! {
             site => &data.settings,
             user => auth.username,
-            csrf => csrf_from(&headers),
+            csrf => csrf_from(&st, &headers),
             active => "import",
             ok => q.ok,
             error => q.error,
@@ -1184,7 +1192,7 @@ pub async fn smart_preview(
     Extension(auth): Extension<AdminUser>,
     Form(form): Form<SmartForm>,
 ) -> Response {
-    if !csrf_ok(&headers, &form._csrf) {
+    if !csrf_ok(&st, &headers, &form._csrf) {
         tracing::warn!(target: "security", "智能导入 CSRF 校验失败");
         return render::error_page(StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试");
     }
@@ -1226,7 +1234,7 @@ pub async fn smart_preview(
         context! {
             site => &data.settings,
             user => auth.username,
-            csrf => csrf_from(&headers),
+            csrf => csrf_from(&st, &headers),
             active => "import",
             ok => Option::<String>::None,
             error => Option::<String>::None,
@@ -1244,7 +1252,7 @@ pub async fn smart_format(
     headers: HeaderMap,
     Form(form): Form<SmartForm>,
 ) -> Response {
-    if !csrf_ok(&headers, &form._csrf) {
+    if !csrf_ok(&st, &headers, &form._csrf) {
         return json_error(StatusCode::FORBIDDEN, "表单校验失败");
     }
     if form.text.trim().is_empty() {
@@ -1317,7 +1325,7 @@ pub async fn backup_page(
     Query(q): Query<BackupQuery>,
 ) -> Response {
     let user = auth.username;
-    let csrf = csrf_from(&headers);
+    let csrf = csrf_from(&st, &headers);
     let data = st.data.load_full();
     let (media_count, media_bytes, _, _) = st.media.stats();
     let snapshots: Vec<serde_json::Value> = backup::list_snapshots(&st.cfg.data_dir)
@@ -1354,7 +1362,7 @@ pub async fn backup_page(
 
 /// 立即生成一份本地快照
 pub async fn backup_snapshot(State(st): State<AppState>, headers: HeaderMap, Form(form): Form<CsrfForm>) -> Response {
-    if !csrf_ok(&headers, &form._csrf) {
+    if !csrf_ok(&st, &headers, &form._csrf) {
         return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
     }
     let data = st.data.load_full();
@@ -1457,7 +1465,7 @@ pub async fn backup_import(
         }
     }
 
-    if !csrf_ok(&headers, &csrf) {
+    if !csrf_ok(&st, &headers, &csrf) {
         tracing::warn!(target: "security", "备份导入 CSRF 校验失败");
         return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
     }
@@ -1541,7 +1549,7 @@ pub async fn backup_import(
                     tracing::warn!("导入站点信息失败: {err:#}");
                 }
             }
-            st.reload();
+            st.reload().await;
             let mode = if replace { "覆盖" } else { "合并" };
             let detail = format!(
                 "{source} · {mode}导入完成：新增 {} 篇，更新 {} 篇，跳过 {} 篇，媒体 {} 个{}",
@@ -1600,9 +1608,9 @@ fn urlencode(input: &str) -> String {
 /* ------------------------------ 维护 ------------------------------ */
 
 pub async fn cache_clear(State(st): State<AppState>, headers: HeaderMap, Form(form): Form<PostForm>) -> Response {
-    if !csrf_ok(&headers, &form._csrf) {
+    if !csrf_ok(&st, &headers, &form._csrf) {
         return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
     }
-    st.reload();
+    st.reload().await;
     Redirect::to("/admin?ok=1").into_response()
 }

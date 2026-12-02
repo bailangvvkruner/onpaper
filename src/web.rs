@@ -82,13 +82,18 @@ fn last_modified(data: &SiteData) -> i64 {
 }
 
 pub fn not_found(st: &AppState, headers: &HeaderMap, lang: crate::i18n::Lang) -> Response {
-    let key = if lang == crate::i18n::Lang::En { "404:en" } else { "404:zh" };
-    if let Some(page) = st.cache.peek(key) {
+    // 404 页也要按语言分开缓存，否则日语访客会拿到中文那份
+    let key = if lang == crate::i18n::Lang::Zh {
+        "404:zh".to_string()
+    } else {
+        format!("404:{}", lang.code())
+    };
+    if let Some(page) = st.cache.peek(&key) {
         let mut res = page.respond(headers);
         *res.status_mut() = StatusCode::NOT_FOUND;
         return res;
     }
-    let data = st.data.load_full();
+    let data = st.data.load();
     let html = render::render(
         st,
         lang,
@@ -97,7 +102,7 @@ pub fn not_found(st: &AppState, headers: &HeaderMap, lang: crate::i18n::Lang) ->
     )
     .unwrap_or_else(|_| "<h1>404</h1>".to_string());
     let page = std::sync::Arc::new(render::CachedPage::new(html, 0, "public, max-age=60"));
-    st.cache.insert(key.to_string(), page.clone());
+    st.cache.insert(key, page.clone());
     let mut res = page.respond(headers);
     *res.status_mut() = StatusCode::NOT_FOUND;
     res
@@ -115,13 +120,12 @@ fn index_page(
     let per = data.settings.per_page.max(1);
     let total = data.posts.len();
     let total_pages = if total == 0 { 1 } else { total.div_ceil(per) };
-    let en = lang == crate::i18n::Lang::En;
-    // 首页第一页是最高频路径，键直接借用常量，省掉一次堆分配
-    let key: std::borrow::Cow<'_, str> = match (page, en) {
-        (1, false) => std::borrow::Cow::Borrowed("index:1"),
-        (1, true) => std::borrow::Cow::Borrowed("index:1:en"),
-        (n, false) => std::borrow::Cow::Owned(format!("index:{n}")),
-        (n, true) => std::borrow::Cow::Owned(format!("index:{n}:en")),
+    // 缓存键必须带语言。以前只有「en / 非 en」两档，八种语言一上来，
+    // 日语访客会命中中文那份缓存 —— 页面语言是 zh-CN，日期也是中文格式。
+    // 中文第一页仍然借用常量键，省掉一次堆分配。
+    let key: std::borrow::Cow<'_, str> = match (page, lang) {
+        (1, crate::i18n::Lang::Zh) => std::borrow::Cow::Borrowed("index:1"),
+        (n, l) => std::borrow::Cow::Owned(format!("index:{n}:{}", l.code())),
     };
 
     render::cached(st, key.as_ref(), headers, || {
@@ -153,7 +157,7 @@ pub async fn index(
     path_page: Option<Path<String>>,
     Query(q): Query<PageQuery>,
 ) -> Response {
-    let data = st.data.load_full();
+    let data = st.data.load();
     let lang = crate::i18n::from_headers(&headers, &data.settings.language);
     let per = data.settings.per_page.max(1);
     let total = data.posts.len();
@@ -180,10 +184,10 @@ fn post_page(
     headers: &HeaderMap,
     lang: crate::i18n::Lang,
 ) -> Response {
-    let key = if lang == crate::i18n::Lang::En {
-        format!("post:{}:en", post.slug)
-    } else {
+    let key = if lang == crate::i18n::Lang::Zh {
         format!("post:{}", post.slug)
+    } else {
+        format!("post:{}:{}", post.slug, lang.code())
     };
     render::cached(st, &key, headers, || {
         let (html, toc) = markdown::render(&post.content);
@@ -232,35 +236,60 @@ fn post_page(
 }
 
 pub async fn post_detail(State(st): State<AppState>, headers: HeaderMap, Path(slug): Path<String>) -> Response {
-    let data = st.data.load_full();
+    let data = st.data.load();
     let lang = crate::i18n::from_headers(&headers, &data.settings.language);
+    // 借用索引里的那篇，不复制。Post 带着全文正文，clone 一次就是几 MB 的拷贝；
+    // data 是 Arc，活到函数结束，引用完全够用。
     let post = match data.by_slug.get(&slug) {
-        Some(p) if p.is_published() && !p.is_page() => p.clone(),
+        Some(p) if p.is_published() && !p.is_page() => p,
         _ => return not_found(&st, &headers, lang),
     };
     st.views.bump(&post.id);
-    post_page(&st, &data, &post, &headers, lang)
+    post_page(&st, &data, post, &headers, lang)
+}
+
+/// 单篇的实时浏览量。
+///
+/// 文章页是整页缓存的，把 `views` 烘进 HTML 就等于把它冻在渲染那一刻：
+/// 改稿之后数字才跳一次，读者看到的永远是旧的。页面里留一个占位，
+/// 由前端的 defer 脚本问一次这个接口，数字才是活的。
+pub async fn views_json(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+    let data = st.data.load();
+    let n = match data.by_id.get(&id) {
+        Some(post) => post.views + st.views.of(&post.id),
+        None => 0,
+    };
+    let mut res = Response::new(Body::from(format!("{{\"n\":{n}}}")));
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
 }
 
 /* ----------------------------- 标签 ----------------------------- */
 
 pub async fn tag_detail(State(st): State<AppState>, headers: HeaderMap, Path(slug): Path<String>) -> Response {
-    let data = st.data.load_full();
+    let data = st.data.load();
     let lang = crate::i18n::from_headers(&headers, &data.settings.language);
-    let tag = match data.tags.iter().find(|t| t.slug == slug) {
-        Some(t) => t.clone(),
-        None => return not_found(&st, &headers, lang),
+    // 只借不 clone：标签名和 slug 都在 data 里活得够久
+    let Some(tag) = data.tags.iter().find(|t| t.slug == slug) else {
+        return not_found(&st, &headers, lang);
     };
-    let posts: Vec<PostCard> = data
-        .posts
-        .iter()
-        .filter(|p| p.tags.iter().any(|t| t == &tag.name))
-        .map(|p| to_card(p, &data, lang))
-        .collect();
 
-    let en = lang == crate::i18n::Lang::En;
-    let key = if en { format!("tag:{slug}:en") } else { format!("tag:{slug}") };
+    let key = if lang == crate::i18n::Lang::Zh {
+        format!("tag:{slug}")
+    } else {
+        format!("tag:{slug}:{}", lang.code())
+    };
     render::cached(&st, &key, &headers, || {
+        // 卡片必须在缓存闭包里构造：放到外面的话，每次命中都要先把整库遍历一遍、
+        // 给每篇文章生成一张 PostCard（含 plain_text 抠字），缓存等于白做。
+        let posts: Vec<PostCard> = data
+            .posts
+            .iter()
+            .filter(|p| p.tags.iter().any(|t| t == &tag.name))
+            .map(|p| to_card(p, &data, lang))
+            .collect();
         let html = render::render(
             &st,
             lang,
@@ -278,10 +307,14 @@ pub async fn tag_detail(State(st): State<AppState>, headers: HeaderMap, Path(slu
 }
 
 pub async fn tags_index(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let data = st.data.load_full();
+    let data = st.data.load();
     let lang = crate::i18n::from_headers(&headers, &data.settings.language);
-    let key = if lang == crate::i18n::Lang::En { "tags:en" } else { "tags" };
-    render::cached(&st, key, &headers, || {
+    let key = if lang == crate::i18n::Lang::Zh {
+        "tags".to_string()
+    } else {
+        format!("tags:{}", lang.code())
+    };
+    render::cached(&st, &key, &headers, || {
         let html = render::render(
             &st,
             lang,
@@ -295,10 +328,14 @@ pub async fn tags_index(State(st): State<AppState>, headers: HeaderMap) -> Respo
 /* ----------------------------- 归档 ----------------------------- */
 
 pub async fn archive(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let data = st.data.load_full();
+    let data = st.data.load();
     let lang = crate::i18n::from_headers(&headers, &data.settings.language);
-    let key = if lang == crate::i18n::Lang::En { "archive:en" } else { "archive" };
-    render::cached(&st, key, &headers, || {
+    let key = if lang == crate::i18n::Lang::Zh {
+        "archive".to_string()
+    } else {
+        format!("archive:{}", lang.code())
+    };
+    render::cached(&st, &key, &headers, || {
         let mut years: Vec<ArchiveYear> = Vec::new();
         for post in &data.posts {
             let year = util::year_of(post.sort_ts());
@@ -327,13 +364,21 @@ pub async fn search(
     headers: HeaderMap,
     Query(q): Query<SearchQuery>,
 ) -> Response {
-    let data = st.data.load_full();
+    let data = st.data.load();
     let lang = crate::i18n::from_headers(&headers, &data.settings.language);
     let raw = q.q.unwrap_or_default();
     // 关键词长度封顶：搜索是对全部正文做子串扫描，
     // 一个 10MB 的 q 参数能让这台 2 核机器直接跪。
     let query: String = raw.chars().take(64).collect();
     let keyword = query.trim().to_lowercase();
+    // 同一个词被反复搜是常态（有人会刷新、有人从历史记录点回来），
+    // 而每次搜索都要扫全库正文、给每条命中抠摘要。缓存放在有界 LRU 里。
+    let key = format!("q:{}:{keyword}", lang.code());
+    if !keyword.is_empty() {
+        if let Some(res) = st.search.get(&key, &headers) {
+            return res;
+        }
+    }
     let mut hits: Vec<SearchHit> = Vec::new();
 
     if !keyword.is_empty() {
@@ -379,31 +424,36 @@ pub async fn search(
             return render::error_page_lang(StatusCode::INTERNAL_SERVER_ERROR, lang, crate::i18n::t(lang, "err.search_down"));
         }
     };
+    // 搜索页不落 PageCache，但可以进有界 LRU：同一个词第二次问就是直接出字节
+    if !keyword.is_empty() {
+        let page = std::sync::Arc::new(render::CachedPage::new(html.clone(), 0, "no-store"));
+        st.search.put(key, page);
+    }
     render::html_response(html, "no-store")
 }
 
 fn make_snippet(plain: &str, keyword: &str) -> String {
-    let chars: Vec<char> = plain.chars().collect();
-    if chars.is_empty() {
+    if plain.is_empty() {
         return String::new();
     }
+    // 不再把整篇正文摊成 Vec<char>：那是每命中一条就复制一份全文。
+    // 这里只做一次小写副本（找位置必须），其余用 skip/take 直接迭代。
     let lower = plain.to_lowercase();
-    // 小写折叠可能改变长度，先把字节位置换算成字符下标，再夹紧范围，
-    // 避免在非字符边界上切片导致 panic。
     let char_pos = match lower.find(keyword) {
-        Some(pos) => lower[..pos].chars().count().min(chars.len()),
+        Some(pos) => lower[..pos].chars().count(),
         None => 0,
     };
+    let total = plain.chars().count();
     let start = char_pos.saturating_sub(40);
-    let end = (char_pos + 90).min(chars.len());
+    let end = (char_pos + 90).min(total);
     if start >= end {
-        return chars.iter().take(120).collect();
+        return plain.chars().take(120).collect();
     }
-    let mut text: String = chars[start..end].iter().collect();
+    let mut text: String = plain.chars().skip(start).take(end - start).collect();
     if start > 0 {
         text.insert(0, '…');
     }
-    if end < chars.len() {
+    if end < total {
         text.push('…');
     }
     text
@@ -418,10 +468,10 @@ fn static_page(
     headers: &HeaderMap,
     lang: crate::i18n::Lang,
 ) -> Response {
-    let key = if lang == crate::i18n::Lang::En {
-        format!("page:{}:en", post.slug)
-    } else {
+    let key = if lang == crate::i18n::Lang::Zh {
         format!("page:{}", post.slug)
+    } else {
+        format!("page:{}:{}", post.slug, lang.code())
     };
     render::cached(st, &key, headers, || {
         let (html, toc) = markdown::render(&post.content);
@@ -453,13 +503,13 @@ fn static_page(
 }
 
 pub async fn page_detail(State(st): State<AppState>, headers: HeaderMap, Path(slug): Path<String>) -> Response {
-    let data = st.data.load_full();
+    let data = st.data.load();
     let lang = crate::i18n::from_headers(&headers, &data.settings.language);
     let post = match data.by_slug.get(&slug) {
-        Some(p) if p.is_published() && p.is_page() => p.clone(),
+        Some(p) if p.is_published() && p.is_page() => p,
         _ => return not_found(&st, &headers, lang),
     };
-    static_page(&st, &data, &post, &headers, lang)
+    static_page(&st, &data, post, &headers, lang)
 }
 
 /* ----------------------------- 缓存预热 ----------------------------- */
@@ -469,13 +519,19 @@ pub async fn page_detail(State(st): State<AppState>, headers: HeaderMap, Path(sl
 /// 上限 200 篇：超大站点交给按需渲染，避免重启时长时间占 CPU。
 pub fn prewarm(st: &AppState) {
     let started = std::time::Instant::now();
-    let data = st.data.load_full();
+    let data = st.data.load();
     let headers = HeaderMap::new();
 
     let per = data.settings.per_page.max(1);
     let total_pages = if data.posts.is_empty() { 1 } else { data.posts.len().div_ceil(per) };
-    // 两种语言各预热一份：读者切换语言时也是缓存命中
-    for lang in [crate::i18n::Lang::Zh, crate::i18n::Lang::En] {
+    // 只预热「站点默认语言 + 英文」：八种语言全量预热等于把启动成本乘八，
+    // 而实际流量几乎全落在这两门上。其余语言第一次访问时按需渲染，之后照样命中。
+    let default_lang = crate::i18n::site_default(&data.settings.language);
+    let mut langs = vec![default_lang];
+    if default_lang != crate::i18n::Lang::En {
+        langs.push(crate::i18n::Lang::En);
+    }
+    for lang in langs {
         for page in 1..=total_pages {
             index_page(st, &data, page, &headers, lang);
         }
@@ -554,7 +610,7 @@ pub async fn set_lang(
 /* ----------------------------- 订阅与索引 ----------------------------- */
 
 pub async fn feed(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let data = st.data.load_full();
+    let data = st.data.load();
     if let Some(res) = st.cache.get("feed", &headers) {
         return res;
     }
@@ -609,7 +665,7 @@ pub async fn feed(State(st): State<AppState>, headers: HeaderMap) -> Response {
 }
 
 pub async fn sitemap(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let data = st.data.load_full();
+    let data = st.data.load();
     if let Some(res) = st.cache.get("sitemap", &headers) {
         return res;
     }
@@ -672,7 +728,7 @@ pub async fn robots(State(st): State<AppState>) -> Response {
 }
 
 pub async fn manifest(State(st): State<AppState>) -> Response {
-    let data = st.data.load_full();
+    let data = st.data.load();
     let body = serde_json::json!({
         "name": data.settings.title,
         "short_name": data.settings.title,
@@ -820,14 +876,6 @@ pub async fn upload_file(State(st): State<AppState>, headers: HeaderMap, Path(pa
         header::CONTENT_TYPE,
         HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
-    // PDF 内联打开等于把同源页面交给一个能跑脚本的文档格式；
-    // 统一按附件下发，要看就在本地阅读器里看。
-    if mime == "application/pdf" {
-        let name = rel.rsplit('/').next().unwrap_or("file.pdf");
-        if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
-            h.insert(header::CONTENT_DISPOSITION, value);
-        }
-    }
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if let Ok(value) = HeaderValue::from_str(&len.to_string()) {
         h.insert(header::CONTENT_LENGTH, value);
@@ -852,30 +900,62 @@ pub async fn upload_file(State(st): State<AppState>, headers: HeaderMap, Path(pa
         }
     }
 
-    let inline = mime.starts_with("image/")
-        || mime.starts_with("video/")
-        || mime.starts_with("audio/")
-        || mime == "application/pdf";
-    // SVG 是唯一能内联脚本的图片格式：作为子资源加载时浏览器不会执行脚本，
-    // 但被直接打开就是一张可以伪造任何界面的网页。所以一律改成附件下载，
-    // 页面里的 <img src> 仍然正常显示（子资源不受 Content-Disposition 影响）。
-    let force_download = mime == "image/svg+xml";
-    h.insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_static(if inline && !force_download {
-            "inline"
-        } else {
-            "attachment"
-        }),
-    );
-    // SVG 直接打开时可能执行脚本，单独加沙箱
-    if force_download {
+    // 能内联的只有「浏览器只会当成子资源渲染」的三类。
+    // PDF 不在此列：它可以在同源里跑脚本，内联打开等于把站点交给一个文档格式。
+    // SVG 同理，而且它必须是图片里唯一被强制下载的。
+    h.insert(header::CONTENT_DISPOSITION, content_disposition(&mime, &rel));
+    // SVG 直接打开时可能执行脚本，单独加沙箱（PDF 不需要，阅读器自己有沙箱）
+    if mime == "image/svg+xml" {
         h.insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
         );
     }
     res
+}
+
+/// 上传文件的 Content-Disposition。
+///
+/// 规则只有一条：**能内联的只有浏览器只会当子资源渲染的图片/音视频**，
+/// 而且 SVG 还得强制下载（它被直接打开就是一张能跑脚本的网页）。
+/// PDF 明确在下载之列 —— 早先这里写过两次同一个头，后写的 `inline`
+/// 把前面的 `attachment; filename=…` 覆盖掉了，PDF 一直是内联打开的。
+fn content_disposition(mime: &str, rel: &str) -> HeaderValue {
+    let inline = mime.starts_with("image/")
+        || mime.starts_with("video/")
+        || mime.starts_with("audio/");
+    let force_download = mime == "image/svg+xml" || mime == "application/pdf";
+    if inline && !force_download {
+        return HeaderValue::from_static("inline");
+    }
+    if force_download {
+        let raw = rel.rsplit('/').next().unwrap_or("file");
+        // 纯 ASCII 且不带引号/反斜杠：直接给文件名
+        let simple = raw
+            .chars()
+            .all(|c| c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\');
+        let value = if simple {
+            format!("attachment; filename=\"{raw}\"")
+        } else {
+            // 非 ASCII 文件名按 RFC 5987 再给一份 filename*，
+            // 老浏览器退回一个安全的 ASCII 名字（保留扩展名）
+            let ext = raw.rsplit_once('.').map(|(_, e)| e).filter(|e| e.is_ascii()).unwrap_or("");
+            let fallback = if ext.is_empty() { "download".to_string() } else { format!("download.{ext}") };
+            let mut encoded = String::with_capacity(raw.len() * 3);
+            for b in raw.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'~') {
+                    encoded.push(b as char);
+                } else {
+                    encoded.push_str(&format!("%{b:02X}"));
+                }
+            }
+            format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+        };
+        if let Ok(header) = HeaderValue::from_str(&value) {
+            return header;
+        }
+    }
+    HeaderValue::from_static("attachment")
 }
 
 /// 只接受单段 `bytes=` 范围；多段范围退回整文件
@@ -942,7 +1022,40 @@ fn _assert_into_response(marker: impl IntoResponse) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_local_path;
+    use super::{content_disposition, safe_local_path};
+
+    /// PDF 必须下载。这条曾经是坏的：同一个响应里先后写过两次
+    /// Content-Disposition，后写的 inline 把 attachment 覆盖掉了。
+    #[test]
+    fn pdf_is_downloaded_not_inlined() {
+        let value = content_disposition("application/pdf", "uploads/2026/a.pdf");
+        let text = value.to_str().unwrap();
+        assert!(text.starts_with("attachment"), "{text}");
+        assert!(text.contains("a.pdf"), "{text}");
+    }
+
+    /// SVG 是唯一必须强制下载的图片格式；普通图片继续内联。
+    #[test]
+    fn svg_downloads_while_other_media_inline() {
+        let svg = content_disposition("image/svg+xml", "a.svg");
+        assert_eq!(svg.to_str().unwrap(), "attachment; filename=\"a.svg\"");
+        assert_eq!(content_disposition("image/png", "a.png"), "inline");
+        assert_eq!(content_disposition("video/mp4", "a.mp4"), "inline");
+        assert_eq!(content_disposition("application/zip", "a.zip"), "attachment");
+    }
+
+    /// 非 ASCII 文件名要按 RFC 5987 给出 filename*，并保留一个 ASCII 兜底名。
+    #[test]
+    fn non_ascii_filename_uses_rfc5987() {
+        let value = content_disposition("application/pdf", "报告.pdf");
+        let text = value.to_str().unwrap();
+        assert!(text.starts_with("attachment"), "{text}");
+        assert!(text.contains("filename*=UTF-8''"), "{text}");
+        assert!(text.contains("download.pdf"), "{text}");
+        assert!(!text.contains("报告"), "头部里不该出现原始 UTF-8: {text}");
+
+        assert_eq!(content_disposition("image/svg+xml", "a.svg"), "attachment; filename=\"a.svg\"");
+    }
 
     #[test]
     fn lang_switch_only_returns_local_paths() {

@@ -784,28 +784,58 @@ fn strip_comments(html: &str) -> String {
     out
 }
 
+/// 大小写不敏感的字节查找，`needle` 必须是 ASCII 小写。
+///
+/// 存在的理由：同一段逻辑写成「每次循环把剩余全文 to_ascii_lowercase() 再 find」
+/// 是 O(N²) 的**分配**放大 —— 一份 10MB、含上千个 `<script>` 的 HTML，
+/// 会一路产生几十 GB 临时字符串，导入时直接把机器拖进 OOM。
+/// 这里只读不复制，按字节比较，外层的搜索起点又只前进，整体是线性的。
+fn find_ci(hay: &str, needle: &str) -> Option<usize> {
+    let h = hay.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return Some(0);
+    }
+    if h.len() < n.len() {
+        return None;
+    }
+    let last = h.len() - n.len();
+    let mut i = 0;
+    while i <= last {
+        if h[i].eq_ignore_ascii_case(&n[0])
+            && h[i..i + n.len()]
+                .iter()
+                .zip(n)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn strip_block(html: &str, tag: &str) -> String {
     let open = format!("<{tag}");
     let close = format!("</{tag}");
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(start) = lower.find(&open) else {
+        let Some(start) = find_ci(rest, &open) else {
             out.push_str(rest);
             break;
         };
         out.push_str(&rest[..start]);
-        let after = &lower[start..];
+        let after = &rest[start..];
         let Some(gt) = after.find('>') else {
             break;
         };
-        if after[..gt].ends_with('/') {
+        if after[..gt].trim_end().ends_with('/') {
             rest = &rest[start + gt + 1..];
             continue;
         }
-        match after.find(&close) {
-            Some(cend) => match lower[start + cend..].find('>') {
+        match find_ci(&rest[start..], &close) {
+            Some(cend) => match rest[start + cend..].find('>') {
                 Some(gend) => rest = &rest[start + cend + gend + 1..],
                 None => break,
             },
@@ -1358,8 +1388,9 @@ pub fn extract_inline_images(input: &str, max_total: usize) -> (String, Vec<Inli
     let mut total = 0usize;
 
     loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(pos) = lower.find("data:image/") else {
+        // 只做不复制的大小写无关查找：这里每处理一张图就把 rest 往后推，
+        // 旧写法在循环里对剩余全文 to_ascii_lowercase()，图片多时是 O(N²) 分配。
+        let Some(pos) = find_ci(rest, "data:image/") else {
             out.push_str(rest);
             break;
         };
