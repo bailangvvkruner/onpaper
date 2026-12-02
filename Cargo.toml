@@ -1,0 +1,38 @@
+[package]
+name = "onpaper"
+version = "0.1.0"
+edition = "2021"
+description = "纸上 · 高性能 Rust 博客引擎"
+
+[dependencies]
+axum = { version = "0.8", features = ["multipart"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "time", "macros", "fs", "io-util", "sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+redb = "2"
+minijinja = { version = "2", features = ["loader", "json"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+argon2 = "0.5"
+rand = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "ansi"] }
+http = "1"
+bytes = "1"
+arc-swap = "1"
+percent-encoding = "2"
+mime_guess = "2"
+anyhow = "1"
+brotli = "7"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# 不用 abort：单个请求里的意外只应结束那条连接，而不是让整站重启
+panic = "unwind"
+strip = true
+incremental = false

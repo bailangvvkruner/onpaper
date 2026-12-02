@@ -1,0 +1,17 @@
+target
+data
+.git
+.gitignore
+.github
+shots
+tools
+deploy
+.sync-state.json
+*.redb
+*.log
+.env
+.env.*
+!.env.example
+README.md
+Dockerfile
+docker-compose.yml

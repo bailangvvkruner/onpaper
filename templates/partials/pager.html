@@ -1,0 +1,25 @@
+{% if pager.total_pages > 1 %}
+<nav class="pagination" aria-label="分页导航">
+  {% if pager.has_prev %}
+  <a class="page-btn" href="{{ pager.prev_url }}">← 上一页</a>
+  {% else %}
+  <span class="page-btn is-disabled">← 上一页</span>
+  {% endif %}
+
+  <span class="page-numbers">
+    {% for n in pager.numbers %}
+      {% if n == pager.page %}
+      <span class="page-num is-current" aria-current="page">{{ n }}</span>
+      {% else %}
+      <a class="page-num" href="{% if n == 1 %}/{% else %}/page/{{ n }}{% endif %}">{{ n }}</a>
+      {% endif %}
+    {% endfor %}
+  </span>
+
+  {% if pager.has_next %}
+  <a class="page-btn" href="{{ pager.next_url }}">下一页 →</a>
+  {% else %}
+  <span class="page-btn is-disabled">下一页 →</span>
+  {% endif %}
+</nav>
+{% endif %}

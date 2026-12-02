@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+
+{% block title %}标签 · {{ tag.name }} · {{ site.title }}{% endblock %}
+{% block description %}标签「{{ tag.name }}」下的全部文章{% endblock %}
+
+{% block content %}
+<section class="shell page-head">
+  <p class="page-kicker">标签</p>
+  <h1 class="page-title">{{ tag.name }}</h1>
+  <p class="page-desc">共 {{ posts | length }} 篇 · <a href="/tags">查看全部标签</a></p>
+</section>
+
+<section class="shell listing">
+  <div class="post-list">
+  {% for post in posts %}
+    <article class="post-card">
+      <a class="post-card-link" href="/post/{{ post.slug }}">
+        <div class="post-card-meta">
+          <time datetime="{{ post.date_iso }}">{{ post.date_text }}</time>
+          <span class="dot" aria-hidden="true">·</span>
+          <span>约 {{ post.minutes }} 分钟</span>
+        </div>
+        <h2 class="post-card-title">{{ post.title }}</h2>
+        <p class="post-card-excerpt">{{ post.excerpt }}</p>
+      </a>
+    </article>
+  {% endfor %}
+  </div>
+</section>
+{% endblock %}

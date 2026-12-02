@@ -1,0 +1,20 @@
+# 编译产物
+/target
+/data
+/uploads
+*.redb
+*.log
+
+# 本地密钥与配置（.env.example 是模板，保留）
+.env
+.env.local
+.sync-state.json
+
+# 编辑器
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# 视觉验收截图（仓库只保留 docs/ 里压缩过的预览图）
+shots/

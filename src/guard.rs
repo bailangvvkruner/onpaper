@@ -1,0 +1,441 @@
+//! 请求防护层。
+//!
+//! 三层防御，互相独立：
+//!
+//! 1. **全站限速**（`RateLimiter`）：按来源 IP 分片计数，挡住 CC、爬虫风暴与
+//!    扫目录脚本。静态资源不计入，避免正常访客被误伤。
+//! 2. **登录防爆破**（`LoginGuard`）：IP、账号、全局三个维度各自计数。
+//!    只按 IP 计数是不够的 —— 攻击者用 IPv6 轮换地址就能绕开，
+//!    而对固定账号撞库又必须能在账号维度封停。
+//! 3. **Argon2 并发闸门**：单次校验约占 19MB 内存，不设闸门时 100 个并发登录
+//!    就是 1.9GB 内存放大攻击，2GB 的机器会被直接打爆。
+//!
+//! 所有拦截都会写一条 `security` 目标的结构化日志，方便事后回溯。
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::Response;
+
+use crate::AppState;
+
+/* --------------------------- 客户端地址 --------------------------- */
+
+/// 取真实客户端 IP。只有显式开启 `ONPAPER_TRUST_PROXY` 时才信任转发头，
+/// 否则任何人都能用伪造的 X-Forwarded-For 绕过所有限流。
+pub fn real_ip(headers: &HeaderMap, addr: SocketAddr, trust_proxy: bool) -> IpAddr {
+    if trust_proxy {
+        if let Some(raw) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = raw.split(',').next() {
+                if let Ok(ip) = first.trim().parse::<IpAddr>() {
+                    return normalise(ip);
+                }
+            }
+        }
+        if let Some(raw) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+            if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+                return normalise(ip);
+            }
+        }
+    }
+    normalise(addr.ip())
+}
+
+fn normalise(ip: IpAddr) -> IpAddr {
+    match ip {
+        // ::ffff:1.2.3.4 与 1.2.3.4 必须算作同一个来源
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
+/// 计数键。IPv6 按 /64 聚合：一个 /64 里有 2^64 个可用地址，
+/// 不聚合的话「按 IP 限流」形同虚设。
+pub fn bucket_of(ip: IpAddr) -> u64 {
+    match ip {
+        IpAddr::V4(v4) => u32::from(v4) as u64,
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let prefix = ((s[0] as u64) << 48) | ((s[1] as u64) << 32) | ((s[2] as u64) << 16) | s[3] as u64;
+            prefix ^ 0x8000_0000_0000_0000
+        }
+    }
+}
+
+/* ---------------------------- 限速器 ---------------------------- */
+
+const SHARDS: usize = 32;
+
+struct Bucket {
+    hits: u32,
+    reset: Instant,
+}
+
+/// 分片计数限速器。
+///
+/// 读路径只抢一把分片锁（1/32 的竞争），键是 u64，热路径上没有字符串分配。
+pub struct RateLimiter {
+    shards: Vec<Mutex<HashMap<u64, Bucket>>>,
+    limit: u32,
+    window: Duration,
+    ticks: AtomicU64,
+}
+
+impl RateLimiter {
+    pub fn new(limit: u32, window: Duration) -> Self {
+        Self {
+            shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            limit,
+            window,
+            ticks: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn shard_of(key: u64) -> usize {
+        // 乘一个奇数再取高位，避免低位规律的键全挤进同一个分片
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize % SHARDS
+    }
+
+    /// `Ok(())` 放行；`Err(剩余秒数)` 拒绝。
+    pub fn check(&self, key: u64) -> Result<(), u64> {
+        let mut map = match self.shards[Self::shard_of(key)].lock() {
+            Ok(m) => m,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        let bucket = map.entry(key).or_insert(Bucket { hits: 0, reset: now + self.window });
+        if now >= bucket.reset {
+            bucket.hits = 0;
+            bucket.reset = now + self.window;
+        }
+        bucket.hits = bucket.hits.saturating_add(1);
+        let hits = bucket.hits;
+        let left = bucket.reset.saturating_duration_since(now).as_secs().max(1);
+        drop(map);
+
+        // 每 4096 次请求顺手清扫一个分片，长期运行也不会无限增长
+        if self.ticks.fetch_add(1, Ordering::Relaxed) % 4096 == 0 {
+            self.sweep(now);
+        }
+        if hits > self.limit {
+            Err(left)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn sweep(&self, now: Instant) {
+        let idx = (self.ticks.load(Ordering::Relaxed) / 4096) as usize % SHARDS;
+        if let Ok(mut map) = self.shards[idx].lock() {
+            map.retain(|_, b| b.reset > now);
+        }
+    }
+
+    pub fn entries(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().map(|m| m.len()).unwrap_or(0))
+            .sum()
+    }
+
+    pub fn limit(&self) -> u32 {
+        self.limit
+    }
+}
+
+/* ------------------------ 失败计数（登录） ------------------------ */
+
+struct Fail {
+    count: u32,
+    first: Instant,
+    until: Instant,
+}
+
+struct FailureLog {
+    map: Mutex<HashMap<String, Fail>>,
+    limit: u32,
+    window: Duration,
+    lockout: Duration,
+    cap: usize,
+}
+
+impl FailureLog {
+    fn new(limit: u32, window: Duration, lockout: Duration, cap: usize) -> Self {
+        Self { map: Mutex::new(HashMap::new()), limit, window, lockout, cap }
+    }
+
+    /// 还在封禁期内则返回剩余秒数
+    fn blocked(&self, key: &str) -> Option<u64> {
+        let now = Instant::now();
+        let mut map = match self.map.lock() {
+            Ok(m) => m,
+            Err(p) => p.into_inner(),
+        };
+        let entry = map.get_mut(key)?;
+        if entry.until > now {
+            return Some(entry.until.saturating_duration_since(now).as_secs().max(1));
+        }
+        if now.duration_since(entry.first) >= self.window {
+            map.remove(key);
+        }
+        None
+    }
+
+    fn record(&self, key: &str) -> u32 {
+        let now = Instant::now();
+        let mut map = match self.map.lock() {
+            Ok(m) => m,
+            Err(p) => p.into_inner(),
+        };
+        if map.len() > self.cap {
+            map.retain(|_, f| f.until > now || now.duration_since(f.first) < self.window);
+        }
+        let entry = map
+            .entry(key.to_string())
+            .or_insert(Fail { count: 0, first: now, until: now });
+        if now.duration_since(entry.first) >= self.window {
+            entry.count = 0;
+            entry.first = now;
+            entry.until = now;
+        }
+        entry.count = entry.count.saturating_add(1);
+        if entry.count >= self.limit {
+            entry.until = now + self.lockout;
+        }
+        entry.count
+    }
+
+    fn clear(&self, key: &str) {
+        if let Ok(mut map) = self.map.lock() {
+            map.remove(key);
+        }
+    }
+
+    fn gc(&self) {
+        let now = Instant::now();
+        if let Ok(mut map) = self.map.lock() {
+            map.retain(|_, f| f.until > now || now.duration_since(f.first) < self.window);
+        }
+    }
+}
+
+/// 全局失败闸：海量 IP 同时撞库时，整体冷却登录入口
+struct GlobalGate {
+    fails: u32,
+    window_start: Instant,
+    until: Instant,
+}
+
+/* ---------------------------- 登录守卫 ---------------------------- */
+
+pub struct LoginGuard {
+    by_ip: FailureLog,
+    by_user: FailureLog,
+    global: Mutex<GlobalGate>,
+    /// 同时进行的 Argon2 校验数（每个约 19MB）
+    verify: tokio::sync::Semaphore,
+    /// 用户名不存在时用来跑一次等价开销的校验，消除时序差异（防账号枚举）
+    dummy: String,
+}
+
+pub struct Verdict {
+    /// 被判封禁时的剩余秒数
+    pub retry_after: Option<u64>,
+    /// 触发了哪一维度（写日志用）
+    pub reason: &'static str,
+}
+
+impl LoginGuard {
+    pub fn new() -> Arc<Self> {
+        // 启动时算一次哑哈希：之后每次「用户不存在」都拿它跑一遍同样的 Argon2，
+        // 攻击者便无法用响应快慢来枚举账号是否存在。
+        let dummy = crate::security::hash_password("onpaper/timing-equaliser")
+            .unwrap_or_else(|_| String::from("$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+        Arc::new(Self {
+            // 同一 IP：10 分钟内失败 10 次 → 封 15 分钟
+            by_ip: FailureLog::new(10, Duration::from_secs(600), Duration::from_secs(900), 20_000),
+            // 同一账号：10 分钟内失败 6 次 → 封 15 分钟（抵御分布式撞库）
+            by_user: FailureLog::new(6, Duration::from_secs(600), Duration::from_secs(900), 20_000),
+            global: Mutex::new(GlobalGate {
+                fails: 0,
+                window_start: Instant::now(),
+                until: Instant::now(),
+            }),
+            // 2 个并发 = 峰值约 38MB，2GB 机器完全扛得住
+            verify: tokio::sync::Semaphore::new(2),
+            dummy,
+        })
+    }
+
+    /// 用户名不存在时调用：跑一次等价开销的校验，返回值恒为 false
+    pub fn fake_verify(&self, password: &str) -> bool {
+        let _ = crate::security::verify_password(&self.dummy, password);
+        false
+    }
+
+    /// 登录尝试前先问一句：这个来源 / 这个账号还能不能试
+    pub fn check(&self, ip_key: &str, user: &str) -> Verdict {
+        if let Some(secs) = self.by_ip.blocked(ip_key) {
+            return Verdict { retry_after: Some(secs), reason: "ip" };
+        }
+        if let Some(secs) = self.by_user.blocked(&user.to_ascii_lowercase()) {
+            return Verdict { retry_after: Some(secs), reason: "account" };
+        }
+        let now = Instant::now();
+        let mut gate = match self.global.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if gate.until > now {
+            return Verdict {
+                retry_after: Some(gate.until.saturating_duration_since(now).as_secs().max(1)),
+                reason: "global",
+            };
+        }
+        if now.duration_since(gate.window_start) >= Duration::from_secs(60) {
+            gate.fails = 0;
+            gate.window_start = now;
+        }
+        Verdict { retry_after: None, reason: "" }
+    }
+
+    /// 一次失败：三个维度同时记一笔
+    pub fn fail(&self, ip_key: &str, user: &str) -> (u32, u32) {
+        let ip_hits = self.by_ip.record(ip_key);
+        let user_hits = self.by_user.record(&user.to_ascii_lowercase());
+        let now = Instant::now();
+        if let Ok(mut gate) = self.global.lock() {
+            if now.duration_since(gate.window_start) >= Duration::from_secs(60) {
+                gate.fails = 0;
+                gate.window_start = now;
+            }
+            gate.fails = gate.fails.saturating_add(1);
+            // 一分钟内全网 80 次失败，说明正在被大规模撞库，冷却 60 秒
+            if gate.fails >= 80 {
+                gate.until = now + Duration::from_secs(60);
+                gate.fails = 0;
+                gate.window_start = now;
+            }
+        }
+        (ip_hits, user_hits)
+    }
+
+    /// 登录成功：清掉这个 IP 与账号的失败记录
+    pub fn success(&self, ip_key: &str, user: &str) {
+        self.by_ip.clear(ip_key);
+        self.by_user.clear(&user.to_ascii_lowercase());
+    }
+
+    /// Argon2 闸门。拿不到就说明并发太高，直接让对手排队失败。
+    pub fn permit(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.verify.try_acquire().ok()
+    }
+
+    pub fn gc(&self) {
+        self.by_ip.gc();
+        self.by_user.gc();
+    }
+}
+
+/* ---------------------------- 组合防护 ---------------------------- */
+
+pub struct Shield {
+    /// 动态请求：每 IP 每分钟 600 次
+    pub dynamic: RateLimiter,
+    /// 静态与媒体文件：每 IP 每分钟 2400 次（视频拖动会连发 Range 请求）
+    pub assets: RateLimiter,
+    /// 换行 / 请求头异常等低级探测的累计次数
+    pub suspicious: AtomicU64,
+}
+
+impl Shield {
+    /// 阈值可由环境变量覆盖：本机压测时可临时调高，生产默认保持严格。
+    pub fn new(dynamic_limit: u32, assets_limit: u32) -> Arc<Self> {
+        Arc::new(Self {
+            dynamic: RateLimiter::new(dynamic_limit, Duration::from_secs(60)),
+            assets: RateLimiter::new(assets_limit, Duration::from_secs(60)),
+            suspicious: AtomicU64::new(0),
+        })
+    }
+}
+
+fn too_many(retry_after: u64, message: &str) -> Response {
+    let body = format!(
+        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>请求过于频繁</title><style>\
+         html{{background:#f1eae0}}body{{margin:0;min-height:100vh;display:grid;place-items:center;\
+         font-family:-apple-system,\"PingFang SC\",sans-serif;color:#1c1a16}}\
+         main{{text-align:center;padding:48px 28px;border-radius:22px;\
+         background:rgba(255,253,249,.7);border:1px solid rgba(255,255,255,.75);\
+         box-shadow:0 24px 60px -32px rgba(48,38,26,.5);backdrop-filter:blur(18px)}}\
+         h1{{font-family:Georgia,serif;font-size:2.4rem;margin:0 0 8px;color:#a8491d}}\
+         p{{margin:0;color:#4b453b}}em{{font-style:normal;color:#a8491d;font-variant-numeric:tabular-nums}}\
+         </style></head><body><main><h1>慢一点</h1>\
+         <p>{message}，请在 <em>{retry_after}</em> 秒后重试。</p></main></body></html>"
+    );
+    let mut res = Response::new(Body::from(body));
+    *res.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+    if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+        res.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // 限速层在最外层，被拦下的响应不会再经过 security_headers，这里自己带上基础头
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    h.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+    );
+    res
+}
+
+/// 全站限速中间件。静态资源单独一档，命中缓存后成本极低，不该跟动态页共用额度。
+pub async fn shield_middleware(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0)
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+    let ip = real_ip(req.headers(), peer, st.cfg.trust_proxy);
+    let key = bucket_of(ip);
+    let path = req.uri().path();
+    // 健康检查给监控用，不能被限速挡住
+    if path == "/healthz" {
+        return next.run(req).await;
+    }
+    let limiter = if path.starts_with("/assets/") || path.starts_with("/uploads/") {
+        &st.shield.assets
+    } else {
+        &st.shield.dynamic
+    };
+    if let Err(retry_after) = limiter.check(key) {
+        st.shield.suspicious.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            target: "security",
+            ip = %ip,
+            path = %path,
+            retry_after,
+            "请求被限速"
+        );
+        return too_many(retry_after, "请求过于频繁");
+    }
+    next.run(req).await
+}

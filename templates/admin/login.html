@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>登录 · {{ site.title }}</title>
+<meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#fbf9f5" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#141311" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/style.css">
+<link rel="stylesheet" href="/assets/admin.css">
+<script src="/assets/theme.js"></script>
+</head>
+<body class="login-body">
+<main class="login-card">
+  <div class="login-head">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <h1>{{ site.title }}</h1>
+    <p>后台管理</p>
+  </div>
+  {% if error %}
+  <p class="login-error">{{ message | default("用户名或密码不正确") }}</p>
+  {% endif %}
+  <form method="post" action="/admin/login" class="login-form">
+    <label>
+      <span>用户名</span>
+      <input type="text" name="username" autocomplete="username" required autofocus>
+    </label>
+    <label>
+      <span>密码</span>
+      <input type="password" name="password" autocomplete="current-password" required>
+    </label>
+    <button class="btn btn-block" type="submit">登录</button>
+  </form>
+  <p class="login-foot">Rust 驱动 · OnPaper</p>
+</main>
+</body>
+</html>

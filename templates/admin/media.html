@@ -1,0 +1,62 @@
+{% extends "admin/layout.html" %}
+
+{% block title %}媒体{% endblock %}
+{% block heading %}媒体{% endblock %}
+
+{% block actions %}
+<label class="btn">
+  上传文件
+  <input type="file" accept="image/*,video/*,audio/*,.pdf,.zip" multiple hidden id="media-upload">
+</label>
+<a class="btn btn-ghost" href="/admin/posts/new">写文章</a>
+{% endblock %}
+
+{% block content %}
+<div class="media-stats">
+  <span>共 {{ stats.count }} 个文件</span>
+  <span>占用 {{ stats.size }}</span>
+  <span>图片 {{ stats.images }} 张 · {{ stats.image_size }}</span>
+</div>
+
+{% if items %}
+<div class="media-grid">
+  {% for item in items %}
+  <article class="media-card">
+    <div class="media-thumb">
+      {% if item.kind == "image" %}
+      <img src="{{ item.url }}" alt="{{ item.name }}" loading="lazy" decoding="async"{% if item.width > 0 %} width="{{ item.width }}" height="{{ item.height }}"{% endif %}>
+      {% elif item.kind == "video" %}
+      <span class="media-play" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="26" height="26"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg>
+      </span>
+      {% else %}
+      <span class="media-kind">{{ item.mime }}</span>
+      {% endif %}
+      {% if item.kind != "file" %}<span class="media-kind">{% if item.kind == "video" %}视频{% else %}图片{% endif %}</span>{% endif %}
+    </div>
+    <div class="media-body">
+      <span class="media-name" title="{{ item.path }}">{{ item.name }}</span>
+      <div class="media-meta">
+        <span>{{ item.size }}{% if item.width > 0 %} · {{ item.width }}×{{ item.height }}{% endif %}</span>
+      </div>
+      <div class="media-meta">
+        <span>{{ item.date }}</span>
+        <span>{% if item.refs > 0 %}{{ item.refs }} 处引用{% else %}未使用{% endif %}</span>
+      </div>
+      <div class="media-actions">
+        <button type="button" class="link-btn" data-copy="{{ item.url }}">复制链接</button>
+        <a class="link-btn" href="{{ item.url }}" target="_blank" rel="noopener">打开</a>
+        <form method="post" action="/admin/media/delete" class="inline-form" data-confirm="删除后引用它的文章会显示裂图，确定删除 {{ item.name }}？">
+          <input type="hidden" name="_csrf" value="{{ csrf }}">
+          <input type="hidden" name="path" value="{{ item.path }}">
+          <button class="link-btn danger" type="submit">删除</button>
+        </form>
+      </div>
+    </div>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<p class="empty-state">还没有上传过文件。写文章时把图片或视频拖进正文即可。</p>
+{% endif %}
+{% endblock %}

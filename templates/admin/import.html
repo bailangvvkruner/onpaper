@@ -1,0 +1,167 @@
+{% extends "admin/layout.html" %}
+
+{% block title %}智能导入{% endblock %}
+{% block heading %}智能导入{% endblock %}
+
+{% block content %}
+{% if ok %}<p class="notice ok">{{ detail | default("导入完成") }}</p>{% endif %}
+{% if error %}<p class="notice error">{{ error }}</p>{% endif %}
+
+{% if ok and result and result.source %}
+<section class="panel import-result">
+  <div class="import-result-head">
+    <h2 class="panel-title">已从 {{ result.source }} 导入</h2>
+    <span class="import-chip">{{ result.added }} 新增</span>
+    <span class="import-chip">{{ result.updated }} 更新</span>
+    <span class="import-chip">{{ result.skipped }} 跳过</span>
+    <span class="import-chip">{{ result.media }} 媒体</span>
+  </div>
+  {% if warn_list %}
+  <details class="import-warn">
+    <summary>{{ warn_list | length }} 条提示（不阻断导入）</summary>
+    <ul class="backup-list">
+      {% for w in warn_list %}<li>{{ w }}</li>{% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+  <p class="side-hint">文章已写入，图片地址已重写。可以去 <a href="/admin/posts">文章列表</a> 检查，或继续导入。</p>
+</section>
+{% endif %}
+
+{% if preview %}
+<section class="panel import-preview">
+  <div class="import-result-head">
+    <h2 class="panel-title">识别结果</h2>
+    <span class="import-chip accent">{{ preview.format }}</span>
+    <span class="import-chip">{{ preview.chars }} 字</span>
+    <span class="import-chip">{{ preview.paragraphs }} 段</span>
+    <span class="import-chip">{{ preview.headings }} 标题</span>
+    {% if preview.images %}<span class="import-chip">{{ preview.images }} 图</span>{% endif %}
+  </div>
+
+  {% if preview.warnings %}
+  <details class="import-warn" open>
+    <summary>{{ preview.warnings | length }} 条整理提示</summary>
+    <ul class="backup-list">
+      {% for w in preview.warnings %}<li>{{ w }}</li>{% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+
+  <form method="post" action="/admin/posts/save" class="stack-form import-form">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="id" value="">
+    <input type="hidden" name="kind" value="post">
+
+    <label class="field">
+      <span>标题</span>
+      <input type="text" name="title" value="{{ preview.title }}" maxlength="200" required>
+    </label>
+
+    <div class="import-fields">
+      <label class="field">
+        <span>标签（逗号分隔）</span>
+        <input type="text" name="tags" value="{{ preview.tags }}" placeholder="自动识别，可修改">
+      </label>
+      <label class="field">
+        <span>首屏引言</span>
+        <input type="text" name="lead" value="{{ preview.lead }}" placeholder="可留空">
+      </label>
+    </div>
+
+    <label class="field">
+      <span>摘要</span>
+      <textarea name="excerpt" rows="2">{{ preview.excerpt }}</textarea>
+    </label>
+
+    <div class="import-split">
+      <div class="import-pane">
+        <div class="import-pane-head">Markdown（可继续修改）</div>
+        <textarea class="import-md" name="content" spellcheck="false">{{ preview.markdown }}</textarea>
+      </div>
+      <div class="import-pane">
+        <div class="import-pane-head">排版预览</div>
+        <div class="import-preview-body prose">{{ preview.html | safe }}</div>
+      </div>
+    </div>
+
+    <div class="import-actions">
+      <button class="btn" type="submit" name="status" value="published">发布</button>
+      <button class="btn btn-ghost" type="submit" name="status" value="draft">存为草稿</button>
+      <a class="link-btn" href="/admin/import">重新粘贴</a>
+      <span class="side-hint">图片已存入媒体库；正文会经过同一套 HTML 过滤。</span>
+    </div>
+  </form>
+</section>
+{% else %}
+<div class="import-grid">
+  <section class="panel">
+    <h2 class="panel-title">智能粘贴</h2>
+    <p class="side-hint import-lead">
+      公众号文章、Word 文档、网页正文、Notion、Markdown、纯文本——直接粘进来。
+      会自动识别标题、摘要、标签，清理排版垃圾，图片（含内联 base64）一起入库。
+    </p>
+    <form method="post" action="/admin/import/smart" class="stack-form" data-smart-form>
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <textarea class="import-textarea" name="text" rows="14" spellcheck="false"
+        placeholder="在这里 Ctrl+V 粘贴整篇文章…&#10;&#10;支持带格式的富文本，也支持 Markdown 和没有格式的纯文本。"></textarea>
+      <div class="import-actions">
+        <button class="btn" type="submit">识别并整理</button>
+        <span class="side-hint"><kbd>⌘/Ctrl</kbd> + <kbd>Enter</kbd> 快速识别</span>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2 class="panel-title">一键迁移</h2>
+    <p class="side-hint import-lead">
+      上传其他博客的备份包，自动识别平台、解析 frontmatter、搬迁图片并重写链接。
+    </p>
+    <form method="post" action="/admin/backup/import" enctype="multipart/form-data" class="stack-form import-form">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+
+      <label class="dropzone">
+        <input type="file" name="file" accept=".json,.zip,.xml,.md,.markdown,.html,.htm,.txt" required>
+        <strong>选择备份文件</strong>
+        <span>ZIP / JSON / XML / Markdown / HTML / TXT，最大 90MB</span>
+        <span class="dropzone-file"></span>
+      </label>
+
+      <div class="radio-row">
+        <label><input type="radio" name="mode" value="merge" checked> 合并（同 slug 覆盖，其余保留）</label>
+        <label><input type="radio" name="mode" value="replace"> 覆盖（先自动快照，再清空）</label>
+      </div>
+
+      <div class="import-platforms">
+        <span>Hugo</span><span>Halo</span><span>Hexo</span><span>Jekyll</span>
+        <span>Ghost</span><span>WordPress</span><span>RSS / Atom</span><span>纸上</span>
+      </div>
+
+      <button class="btn" type="submit">开始迁移</button>
+    </form>
+  </section>
+</div>
+
+<section class="panel import-help">
+  <h2 class="panel-title">它是怎么识别的</h2>
+  <div class="import-help-grid">
+    <div>
+      <h3>富文本 / 公众号</h3>
+      <p>剥离 <code>section</code> 样式汤、<code>mso-</code> 属性与脚本，按语义转成标题、段落、引用、列表、表格和代码块。</p>
+    </div>
+    <div>
+      <h3>Hugo / Hexo / Jekyll</h3>
+      <p>同时支持 <code>---</code> YAML 与 <code>+++</code> TOML frontmatter，识别 <code>draft</code>、日期、分类、<code>&lt;!-- more --&gt;</code>。</p>
+    </div>
+    <div>
+      <h3>Halo / Ghost / WordPress</h3>
+      <p>JSON 与 WXR 都会解析出标题、正文、标签、状态与时间；附件类记录自动跳过。</p>
+    </div>
+    <div>
+      <h3>图片与链接</h3>
+      <p>压缩包里的图片按真实类型校验后写入 <code>uploads</code>，正文中的相对路径、<code>static/</code> 前缀会改写为新地址。</p>
+    </div>
+  </div>
+</section>
+{% endif %}
+{% endblock %}

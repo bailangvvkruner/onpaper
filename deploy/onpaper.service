@@ -1,0 +1,29 @@
+[Unit]
+Description=OnPaper Blog Engine
+Documentation=https://github.com/
+After=network.target
+
+[Service]
+Type=simple
+User=onpaper
+Group=onpaper
+WorkingDirectory=/opt/onpaper
+Environment=ONPAPER_ADDR=127.0.0.1:8080
+Environment=ONPAPER_DATA=/var/lib/onpaper
+Environment=ONPAPER_BASE_URL=https://example.com
+Environment=ONPAPER_WORKERS=4
+Environment=RUST_LOG=onpaper=info
+ExecStart=/usr/local/bin/onpaper
+Restart=always
+RestartSec=2
+
+# 安全加固
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/onpaper
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

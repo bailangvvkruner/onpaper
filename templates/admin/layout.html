@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>{% block title %}后台{% endblock %} · {{ site.title }}</title>
+<meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#fbf9f5" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#141311" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/style.css">
+<link rel="stylesheet" href="/assets/admin.css">
+<script src="/assets/theme.js"></script>
+</head>
+<body class="admin-body">
+<aside class="admin-side">
+  <a class="admin-brand" href="/admin">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <span>{{ site.title }}</span>
+  </a>
+  <nav class="admin-nav" aria-label="后台导航">
+    <a href="/admin"{% if active == "dashboard" %} class="is-active" aria-current="page"{% endif %}>概览</a>
+    <a href="/admin/posts"{% if active == "posts" %} class="is-active" aria-current="page"{% endif %}>文章</a>
+    <a href="/admin/import"{% if active == "import" %} class="is-active" aria-current="page"{% endif %}>导入</a>
+    <a href="/admin/media"{% if active == "media" %} class="is-active" aria-current="page"{% endif %}>媒体</a>
+    <a href="/admin/backup"{% if active == "backup" %} class="is-active" aria-current="page"{% endif %}>备份</a>
+    <a href="/admin/settings"{% if active == "settings" %} class="is-active" aria-current="page"{% endif %}>设置</a>
+    <a href="/" target="_blank" rel="noopener">站点 ↗</a>
+  </nav>
+  <div class="admin-side-note">
+    <span class="admin-side-note-title">OnPaper</span>
+    <p>Rust · axum · tokio · redb<br>页面渲染一次，命中即出字节</p>
+  </div>
+  <div class="admin-side-foot">
+    <span class="admin-user">{{ user }}</span>
+    <form method="post" action="/admin/logout">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <button class="link-btn" type="submit">退出</button>
+    </form>
+  </div>
+</aside>
+<div class="admin-main">
+  <header class="admin-top">
+    <h1 class="admin-title">{% block heading %}概览{% endblock %}</h1>
+    <div class="admin-actions">{% block actions %}{% endblock %}</div>
+  </header>
+  <div class="admin-content">
+    {% block content %}{% endblock %}
+  </div>
+</div>
+<script src="/assets/admin.js" defer></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

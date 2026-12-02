@@ -1,0 +1,617 @@
+/* OnPaper · 后台交互
+   删除确认 / Markdown 工具条 / 图片上传与拖拽 / 实时预览 / 本地草稿 / 快捷保存 */
+(function () {
+  'use strict';
+
+  /* ---------------- CSRF ---------------- */
+  // op_csrf 故意不是 HttpOnly：双重提交模式下前端要把它回传给服务端。
+  // 自定义头跨域表单无法伪造，比表单字段更严一层。
+  function csrfToken() {
+    var m = document.cookie.match(/(?:^|;\s*)op_csrf=([^;]+)/);
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+
+  /* 智能识别：把任意富文本交给服务端整理成 Markdown */
+  function smartRequest(payload) {
+    return fetch('/admin/import/format', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        'X-CSRF-Token': csrfToken()
+      },
+      body: '_csrf=' + encodeURIComponent(csrfToken()) + '&text=' + encodeURIComponent(payload)
+    }).then(function (res) {
+      return res.json().then(function (json) {
+        if (!res.ok) throw new Error(json.error || '整理失败');
+        return json;
+      });
+    });
+  }
+
+  /* ---------------- 危险操作二次确认 ---------------- */
+  Array.prototype.forEach.call(document.querySelectorAll('form[data-confirm]'), function (form) {
+    form.addEventListener('submit', function (e) {
+      if (!window.confirm(form.getAttribute('data-confirm'))) {
+        e.preventDefault();
+      }
+    });
+  });
+
+  /* ---------------- 表单离开提醒 ---------------- */
+  var dirty = false;
+  window.addEventListener('beforeunload', function (e) {
+    if (!dirty) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
+
+  /* ---------------- 编辑器 ---------------- */
+  var textarea = document.getElementById('content');
+  if (!textarea) {
+    initMisc();
+    return;
+  }
+
+  var hint = document.querySelector('[data-hint]');
+  var form = document.getElementById('post-form');
+  var main = document.querySelector('.editor-main');
+  var split = document.querySelector('.editor-split');
+  var preview = document.querySelector('.editor-preview');
+  var titleInput = document.querySelector('.title-input');
+
+  function fillIfEmpty(selector, value) {
+    if (!value) return;
+    var el = document.querySelector(selector);
+    if (el && !el.value.trim()) el.value = value;
+  }
+
+  function fillMeta(json) {
+    if (titleInput && !titleInput.value.trim() && json.title && json.title !== '未命名草稿') {
+      titleInput.value = json.title;
+    }
+    fillIfEmpty('input[name="tags"]', json.tags);
+    fillIfEmpty('textarea[name="excerpt"]', json.excerpt);
+    fillIfEmpty('input[name="lead"]', json.lead);
+  }
+
+  function setHint(text, reset) {
+    if (!hint) return;
+    hint.textContent = text;
+    if (reset) {
+      setTimeout(function () {
+        hint.textContent = '支持 Markdown';
+      }, 2200);
+    }
+  }
+
+  function surround(before, after, placeholder) {
+    var start = textarea.selectionStart;
+    var end = textarea.selectionEnd;
+    var selected = textarea.value.slice(start, end) || placeholder || '';
+    textarea.value =
+      textarea.value.slice(0, start) + before + selected + after + textarea.value.slice(end);
+    textarea.selectionStart = start + before.length;
+    textarea.selectionEnd = start + before.length + selected.length;
+    textarea.focus();
+    onEdit();
+  }
+
+  function insertLine(prefix) {
+    var start = textarea.selectionStart;
+    var lineStart = textarea.value.lastIndexOf('\n', start - 1) + 1;
+    textarea.value = textarea.value.slice(0, lineStart) + prefix + textarea.value.slice(lineStart);
+    textarea.selectionStart = textarea.selectionEnd = start + prefix.length;
+    textarea.focus();
+    onEdit();
+  }
+
+  var actions = {
+    h2: function () {
+      insertLine('## ');
+    },
+    h3: function () {
+      insertLine('### ');
+    },
+    bold: function () {
+      surround('**', '**', '加粗文字');
+    },
+    italic: function () {
+      surround('*', '*', '斜体');
+    },
+    link: function () {
+      surround('[', '](https://)', '链接文字');
+    },
+    quote: function () {
+      insertLine('> ');
+    },
+    code: function () {
+      surround('\n```\n', '\n```\n', 'code');
+    },
+    list: function () {
+      insertLine('- ');
+    },
+    hr: function () {
+      surround('\n---\n', '', '');
+    }
+  };
+
+  var toolbar = document.querySelector('.editor-toolbar');
+  if (toolbar) {
+    toolbar.addEventListener('click', function (e) {
+      var btn = e.target.closest('button[data-md]');
+      if (btn) {
+        var action = actions[btn.getAttribute('data-md')];
+        if (action) action();
+      }
+    });
+  }
+
+  /* ---------------- 智能整理 / 富文本粘贴 ---------------- */
+  function replaceAll(text) {
+    textarea.focus();
+    textarea.select();
+    var ok = false;
+    try {
+      ok = document.execCommand('insertText', false, text);
+    } catch (err) {
+      ok = false;
+    }
+    if (!ok) textarea.value = text;
+    textarea.selectionStart = textarea.selectionEnd = 0;
+    onEdit();
+  }
+
+  function insertAt(text, start, end) {
+    textarea.focus();
+    textarea.setSelectionRange(start, end);
+    var ok = false;
+    try {
+      ok = document.execCommand('insertText', false, text);
+    } catch (err) {
+      ok = false;
+    }
+    if (!ok) {
+      textarea.value = textarea.value.slice(0, start) + text + textarea.value.slice(end);
+      textarea.selectionStart = textarea.selectionEnd = start + text.length;
+    }
+    onEdit();
+  }
+
+  var smartBtn = document.querySelector('[data-smart]');
+  if (smartBtn) {
+    smartBtn.addEventListener('click', function () {
+      if (!textarea.value.trim()) {
+        setHint('正文是空的', true);
+        return;
+      }
+      setHint('整理中…');
+      smartRequest(textarea.value)
+        .then(function (json) {
+          replaceAll(json.markdown);
+          fillMeta(json);
+          setHint('已整理 · ' + json.format, true);
+        })
+        .catch(function (err) {
+          setHint(err.message || '整理失败', true);
+        });
+    });
+  }
+
+  // 粘贴富文本时在服务端转成 Markdown；纯文本保持浏览器原生粘贴（更快、可撤销）
+  textarea.addEventListener('paste', function (e) {
+    if (e.shiftKey || !e.clipboardData) return;
+    var html = e.clipboardData.getData('text/html');
+    var plain = e.clipboardData.getData('text/plain');
+    if (!html || !/<(p|div|section|img|h[1-6]|ul|ol|table|br|span|strong|em|blockquote)\b/i.test(html)) {
+      return;
+    }
+    e.preventDefault();
+    var start = textarea.selectionStart;
+    var end = textarea.selectionEnd;
+    setHint('识别粘贴内容…');
+    smartRequest(html)
+      .then(function (json) {
+        insertAt(json.markdown, start, end);
+        fillMeta(json);
+        setHint('已转为 Markdown · ' + json.format, true);
+      })
+      .catch(function () {
+        insertAt(plain || '', start, end);
+        setHint('已按纯文本粘贴', true);
+      });
+  });
+
+  /* ---------------- 上传 ---------------- */
+  function uploadFile(file) {
+    var data = new FormData();
+    data.append('_csrf', csrfToken());
+    data.append('file', file);
+    setHint('上传中…');
+    return fetch('/admin/upload', {
+      method: 'POST',
+      body: data,
+      credentials: 'same-origin',
+      headers: { 'X-CSRF-Token': csrfToken() }
+    })
+      .then(function (res) {
+        return res.json().then(function (json) {
+          if (!res.ok) throw new Error(json.error || '上传失败');
+          return json;
+        });
+      });
+  }
+
+  function insertMedia(file, item) {
+    var name = (file && file.name) || '';
+    var isVideo = /^video\//.test(item.mime || '');
+    var label = name.replace(/\.[^.]+$/, '').replace(/[\[\]]/g, '') || '';
+    if (isVideo) {
+      surround('\n![' + label + '](' + item.url + ')\n', '', '');
+    } else {
+      surround('\n![' + label + '](' + item.url + ')\n', '', '');
+    }
+  }
+
+  var uploadInput = document.querySelector('[data-upload]');
+  if (uploadInput) {
+    uploadInput.addEventListener('change', function () {
+      var files = uploadInput.files;
+      if (!files || !files.length) return;
+      var list = Array.prototype.slice.call(files);
+      list.reduce(function (chain, file) {
+        return chain.then(function () {
+          return uploadFile(file)
+            .then(function (json) {
+              var item = (json.files && json.files[0]) || { url: json.url };
+              insertMedia(file, item);
+              setHint('已插入 ' + list.length + ' 个文件', true);
+            })
+            .catch(function (err) {
+              setHint(err.message || '上传失败', true);
+            });
+        });
+      }, Promise.resolve()).then(function () {
+        uploadInput.value = '';
+      });
+    });
+  }
+
+  if (main && textarea) {
+    ['dragenter', 'dragover'].forEach(function (evt) {
+      main.addEventListener(evt, function (e) {
+        if (!e.dataTransfer || Array.prototype.indexOf.call(e.dataTransfer.types, 'Files') < 0) return;
+        e.preventDefault();
+        main.classList.add('is-dragover');
+      });
+    });
+    ['dragleave', 'drop'].forEach(function (evt) {
+      main.addEventListener(evt, function () {
+        main.classList.remove('is-dragover');
+      });
+    });
+    main.addEventListener('drop', function (e) {
+      if (!e.dataTransfer || !e.dataTransfer.files.length) return;
+      e.preventDefault();
+      var files = Array.prototype.slice.call(e.dataTransfer.files);
+      files.reduce(function (chain, file) {
+        return chain.then(function () {
+          return uploadFile(file)
+            .then(function (json) {
+              insertMedia(file, (json.files && json.files[0]) || { url: json.url });
+              setHint('已插入', true);
+            })
+            .catch(function (err) {
+              setHint(err.message || '上传失败', true);
+            });
+        });
+      }, Promise.resolve());
+    });
+  }
+
+  /* ---------------- 实时预览 ---------------- */
+  var previewTimer = null;
+  var previewSeq = 0;
+  var previewCtl = null;
+  var lastPreviewed = null;
+  function renderPreview() {
+    if (!preview || !split || !split.classList.contains('is-preview')) return;
+    var value = textarea.value;
+    if (value === lastPreviewed) return;
+    lastPreviewed = value;
+    var seq = ++previewSeq;
+    if (previewCtl) previewCtl.abort();
+    previewCtl = typeof AbortController === 'function' ? new AbortController() : null;
+    fetch('/admin/preview', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      body: '_csrf=' + encodeURIComponent(csrfToken()) + '&content=' + encodeURIComponent(value),
+      signal: previewCtl ? previewCtl.signal : undefined
+    })
+      .then(function (res) {
+        return res.json();
+      })
+      .then(function (json) {
+        if (seq !== previewSeq) return;
+        preview.innerHTML = '<div class="prose">' + (json.html || '') + '</div>';
+      })
+      .catch(function (err) {
+        if (err && err.name === 'AbortError') return;
+        if (seq === previewSeq) preview.innerHTML = '<p class="side-hint">预览加载失败</p>';
+      });
+  }
+
+  var previewBtn = document.querySelector('[data-preview-toggle]');
+  if (previewBtn && split) {
+    previewBtn.addEventListener('click', function () {
+      var on = split.classList.toggle('is-preview');
+      if (!on) split.classList.add('is-single');
+      else split.classList.remove('is-single');
+      previewBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      previewBtn.textContent = on ? '关闭预览' : '预览';
+      if (on) {
+        lastPreviewed = null;
+        renderPreview();
+      }
+    });
+  }
+
+  /* ---------------- 本地草稿 ---------------- */
+  var draftKey = 'op-draft:' + (form ? form.querySelector('input[name="id"]').value || 'new' : 'new');
+  var store = null;
+  try {
+    store = window.localStorage;
+  } catch (e) {
+    store = null;
+  }
+
+  function snapshot() {
+    return {
+      title: titleInput ? titleInput.value : '',
+      content: textarea.value,
+      savedAt: Date.now()
+    };
+  }
+
+  var saveTimer = null;
+  function onEdit() {
+    dirty = true;
+    renderPreviewDebounced();
+    if (!store) return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(function () {
+      try {
+        store.setItem(draftKey, JSON.stringify(snapshot()));
+      } catch (e) {
+        /* 超配额时忽略 */
+      }
+    }, 900);
+  }
+
+  function renderPreviewDebounced() {
+    if (!split || !split.classList.contains('is-preview')) return;
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(renderPreview, 420);
+  }
+
+  // 回填未保存的本地草稿
+  if (store) {
+    var raw = null;
+    try {
+      raw = store.getItem(draftKey);
+    } catch (e) {
+      raw = null;
+    }
+    if (raw) {
+      try {
+        var saved = JSON.parse(raw);
+        var sameTitle = (saved.title || '') === (titleInput ? titleInput.value : '');
+        if (saved.content && saved.content !== textarea.value && sameTitle) {
+          var bar = document.createElement('div');
+          bar.className = 'notice';
+          bar.innerHTML =
+            '检测到未保存的本地草稿 <button type="button" class="link-btn" data-restore>恢复</button> · <button type="button" class="link-btn" data-discard>丢弃</button>';
+          main.insertBefore(bar, main.firstChild);
+          bar.querySelector('[data-restore]').addEventListener('click', function () {
+            textarea.value = saved.content;
+            onEdit();
+            bar.remove();
+          });
+          bar.querySelector('[data-discard]').addEventListener('click', function () {
+            try {
+              store.removeItem(draftKey);
+            } catch (e) {
+              /* 忽略 */
+            }
+            bar.remove();
+          });
+        }
+      } catch (e) {
+        /* 损坏的草稿直接忽略 */
+      }
+    }
+  }
+
+  textarea.addEventListener('input', onEdit);
+  if (titleInput) titleInput.addEventListener('input', onEdit);
+
+  if (form) {
+    form.addEventListener('submit', function () {
+      dirty = false;
+      try {
+        if (store) store.removeItem(draftKey);
+      } catch (e) {
+        /* 忽略 */
+      }
+    });
+  }
+
+  // Ctrl/Cmd + S 保存
+  document.addEventListener('keydown', function (e) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      if (form) {
+        e.preventDefault();
+        dirty = false;
+        form.submit();
+      }
+    }
+  });
+
+  // Tab 在编辑区内插入两个空格而不是切换焦点
+  textarea.addEventListener('keydown', function (e) {
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      surround('  ', '', '');
+    }
+  });
+
+  /* ---------------- 字数统计 ---------------- */
+  var countQueued = false;
+  function updateCount() {
+    countQueued = false;
+    var chars = textarea.value.replace(/\s/g, '').length;
+    var el = document.querySelector('[data-count]');
+    if (el) el.textContent = chars + ' 字';
+  }
+  function scheduleCount() {
+    if (countQueued) return;
+    countQueued = true;
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(updateCount);
+    else setTimeout(updateCount, 16);
+  }
+  textarea.addEventListener('input', scheduleCount);
+  updateCount();
+
+  initMisc();
+
+  /* ---------------- 杂项：媒体库 / 备份 ---------------- */
+  function initMisc() {
+    // 媒体库：批量上传后刷新
+    var mediaInput = document.getElementById('media-upload');
+    if (mediaInput) {
+      mediaInput.addEventListener('change', function () {
+        var files = Array.prototype.slice.call(mediaInput.files || []);
+        if (!files.length) return;
+        mediaInput.disabled = true;
+        var done = 0;
+        files.reduce(function (chain, file) {
+          return chain.then(function () {
+            return uploadFile(file)
+              .then(function () {
+                done += 1;
+              })
+              .catch(function () {
+                /* 单个失败不阻断其它文件 */
+              });
+          });
+        }, Promise.resolve()).then(function () {
+          if (done > 0) window.location.reload();
+          else {
+            mediaInput.disabled = false;
+            window.alert('上传失败，请确认文件类型与大小');
+          }
+        });
+      });
+    }
+
+    // 媒体库复制链接
+    Array.prototype.forEach.call(document.querySelectorAll('[data-copy]'), function (btn) {
+      btn.addEventListener('click', function () {
+        var text = btn.getAttribute('data-copy');
+        var done = function () {
+          var old = btn.textContent;
+          btn.textContent = '已复制';
+          setTimeout(function () {
+            btn.textContent = old;
+          }, 1500);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(done, done);
+        } else {
+          done();
+        }
+      });
+    });
+
+    // 备份文件选择
+    var zone = document.querySelector('.dropzone');
+    var fileInput = zone ? zone.querySelector('input[type="file"]') : null;
+    if (zone && fileInput) {
+      var nameEl = zone.querySelector('.dropzone-file');
+      var showName = function () {
+        if (fileInput.files && fileInput.files.length) {
+          if (nameEl) nameEl.textContent = fileInput.files[0].name;
+          zone.classList.add('has-file');
+        }
+      };
+      fileInput.addEventListener('change', showName);
+      ['dragenter', 'dragover'].forEach(function (evt) {
+        zone.addEventListener(evt, function (e) {
+          e.preventDefault();
+          zone.classList.add('is-dragover');
+        });
+      });
+      ['dragleave', 'drop'].forEach(function (evt) {
+        zone.addEventListener(evt, function () {
+          zone.classList.remove('is-dragover');
+        });
+      });
+      zone.addEventListener('drop', function (e) {
+        if (!e.dataTransfer || !e.dataTransfer.files.length) return;
+        e.preventDefault();
+        fileInput.files = e.dataTransfer.files;
+        showName();
+      });
+    }
+
+    // 智能导入页：粘贴富文本就地转 Markdown；Ctrl/⌘ + Enter 直接识别
+    var importArea = document.querySelector('.import-textarea');
+    if (importArea) {
+      var importForm = importArea.closest('form');
+      var importStart = 0;
+      var importEnd = 0;
+      importArea.addEventListener('paste', function (e) {
+        if (e.shiftKey || !e.clipboardData) return;
+        var html = e.clipboardData.getData('text/html');
+        if (!html || !/<(p|div|section|img|h[1-6]|ul|ol|table|br|span|strong|em|blockquote)\b/i.test(html)) {
+          return;
+        }
+        e.preventDefault();
+        importStart = importArea.selectionStart;
+        importEnd = importArea.selectionEnd;
+        smartRequest(html)
+          .then(function (json) {
+            importArea.focus();
+            importArea.setSelectionRange(importStart, importEnd);
+            var ok = false;
+            try {
+              ok = document.execCommand('insertText', false, json.markdown);
+            } catch (err) {
+              ok = false;
+            }
+            if (!ok) {
+              importArea.value =
+                importArea.value.slice(0, importStart) + json.markdown + importArea.value.slice(importEnd);
+            }
+          })
+          .catch(function () {
+            importArea.focus();
+            importArea.setSelectionRange(importStart, importEnd);
+            try {
+              document.execCommand('insertText', false, e.clipboardData.getData('text/plain'));
+            } catch (err) {
+              /* 原生粘贴已阻止，退回插入纯文本 */
+            }
+          });
+      });
+      importArea.addEventListener('keydown', function (e) {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && importForm) {
+          e.preventDefault();
+          if (importForm.requestSubmit) importForm.requestSubmit();
+          else importForm.submit();
+        }
+      });
+    }
+  }
+})();

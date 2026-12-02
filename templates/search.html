@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+
+{% block title %}{% if q %}搜索「{{ q }}」· {% endif %}{{ site.title }}{% endblock %}
+{% block description %}站内搜索{% endblock %}
+
+{% block content %}
+<section class="shell page-head">
+  <h1 class="page-title">搜索</h1>
+  <form class="search-field search-field-wide" action="/search" method="get" role="search">
+    <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M16 16l4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/></svg>
+    <input type="search" name="q" value="{{ q }}" placeholder="输入关键词，回车搜索" aria-label="搜索关键词" autofocus>
+  </form>
+  {% if q %}
+  <p class="page-desc">「{{ q }}」找到 {{ count }} 个结果</p>
+  {% endif %}
+</section>
+
+<section class="shell listing">
+  <div class="post-list">
+    {% for hit in hits %}
+    <article class="post-card">
+      <a class="post-card-link" href="/post/{{ hit.slug }}">
+        <div class="post-card-meta"><span>{{ hit.date_text }}</span></div>
+        <h2 class="post-card-title">{{ hit.title }}</h2>
+        <p class="post-card-excerpt">{{ hit.snippet }}</p>
+      </a>
+    </article>
+    {% endfor %}
+  </div>
+  {% if q and not hits %}<p class="empty-state">没有找到相关内容，换个关键词试试。</p>{% endif %}
+  {% if not q %}<p class="empty-state">输入关键词开始搜索，支持标题、标签与正文。</p>{% endif %}
+</section>
+{% endblock %}

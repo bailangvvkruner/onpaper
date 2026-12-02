@@ -1,0 +1,13 @@
+# 统一用 LF，避免 Windows 上提交的 CRLF 让 Docker/CI 里的脚本起不来
+* text=auto eol=lf
+
+*.sh      text eol=lf
+*.service text eol=lf
+Dockerfile text eol=lf
+*.rs      text eol=lf
+*.toml    text eol=lf
+
+*.png binary
+*.jpg binary
+*.webp binary
+*.redb binary

@@ -1,0 +1,383 @@
+//! 媒体文件：类型嗅探、图片尺寸探测、上传索引与 markdown 增强。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaMeta {
+    /// 相对 uploads 的路径，例如 `20261201/ab12cd34.png`
+    pub path: String,
+    pub size: u64,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub created: i64,
+}
+
+impl MediaMeta {
+    pub fn url(&self) -> String {
+        format!("/uploads/{}", self.path)
+    }
+
+    pub fn is_image(&self) -> bool {
+        self.mime.starts_with("image/")
+    }
+
+    pub fn is_video(&self) -> bool {
+        self.mime.starts_with("video/")
+    }
+}
+
+/// 上传索引：启动时扫描 uploads 目录，运行期随上传/删除增量更新
+pub struct MediaIndex {
+    dir: PathBuf,
+    map: RwLock<HashMap<String, MediaMeta>>,
+}
+
+impl MediaIndex {
+    pub fn load(data_dir: &Path) -> Self {
+        let dir = data_dir.join("uploads");
+        let mut map = HashMap::new();
+        scan(&dir, &dir, &mut map);
+        Self { dir, map: RwLock::new(map) }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn insert(&self, meta: MediaMeta) {
+        if let Ok(mut map) = self.map.write() {
+            map.insert(meta.path.clone(), meta);
+        }
+    }
+
+    pub fn remove(&self, path: &str) -> bool {
+        if let Ok(mut map) = self.map.write() {
+            map.remove(path);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn get(&self, path: &str) -> Option<MediaMeta> {
+        self.map.read().ok()?.get(path).cloned()
+    }
+
+    pub fn list(&self) -> Vec<MediaMeta> {
+        let map = match self.map.read() {
+            Ok(m) => m,
+            Err(p) => p.into_inner(),
+        };
+        let mut items: Vec<MediaMeta> = map.values().cloned().collect();
+        items.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.path.cmp(&a.path)));
+        items
+    }
+
+    pub fn stats(&self) -> (usize, u64, usize, u64) {
+        let map = match self.map.read() {
+            Ok(m) => m,
+            Err(p) => p.into_inner(),
+        };
+        let total = map.len();
+        let bytes: u64 = map.values().map(|m| m.size).sum();
+        let images = map.values().filter(|m| m.is_image()).count();
+        let image_bytes: u64 = map.values().filter(|m| m.is_image()).map(|m| m.size).sum();
+        (total, bytes, images, image_bytes)
+    }
+}
+
+fn scan(root: &Path, dir: &Path, out: &mut HashMap<String, MediaMeta>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan(root, &path, out);
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') {
+            continue;
+        }
+        let rel = match path.strip_prefix(root) {
+            Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+            Err(_) => continue,
+        };
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let created = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
+        let (width, height) = if mime.starts_with("image/") {
+            std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| probe_image(&bytes))
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        out.insert(
+            rel.clone(),
+            MediaMeta { path: rel, size, mime, width, height, created },
+        );
+    }
+}
+
+/* --------------------------- 类型嗅探 --------------------------- */
+
+/// 从文件头判断真实类型，忽略客户端给的扩展名
+pub fn sniff(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(("jpg", "image/jpeg"));
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(("png", "image/png"));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(("gif", "image/gif"));
+    }
+    if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("webp", "image/webp"));
+    }
+    if bytes.len() > 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand == b"avif" || brand == b"avis" {
+            return Some(("avif", "image/avif"));
+        }
+        if brand == b"heic" || brand == b"heix" || brand == b"mif1" {
+            return Some(("heic", "image/heic"));
+        }
+        return Some(("mp4", "video/mp4"));
+    }
+    if bytes.starts_with(b"%PDF") {
+        return Some(("pdf", "application/pdf"));
+    }
+    if bytes.starts_with(b"PK\x03\x04") {
+        return Some(("zip", "application/zip"));
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some(("webm", "video/webm"));
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some(("ogg", "audio/ogg"));
+    }
+    if bytes.starts_with(b"ID3") || bytes.starts_with(&[0xFF, 0xFB]) {
+        return Some(("mp3", "audio/mpeg"));
+    }
+    // SVG：以文本形式出现，可能是 XML 声明
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_lowercase();
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && text.contains("<svg")) {
+        return Some(("svg", "image/svg+xml"));
+    }
+    None
+}
+
+/* ------------------------- 图片尺寸探测 ------------------------- */
+
+/// 读取常见图片格式的宽高，避免页面加载时布局抖动
+pub fn probe_image(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 {
+        return None;
+    }
+    // PNG
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((w, h));
+    }
+    // GIF
+    if bytes.starts_with(b"GIF8") {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        return Some((w, h));
+    }
+    // JPEG：扫描 SOFn 段
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        let mut i = 2;
+        while i + 9 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let marker = bytes[i + 1];
+            if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) {
+                i += 2;
+                continue;
+            }
+            let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+            if len < 2 {
+                return None;
+            }
+            let is_sof = (0xC0..=0xCF).contains(&marker) && marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
+            if is_sof {
+                let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
+                return Some((w, h));
+            }
+            i += 2 + len;
+        }
+        return None;
+    }
+    // WebP
+    if bytes.len() > 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let kind = &bytes[12..16];
+        if kind == b"VP8X" {
+            let w = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
+            let h = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
+            return Some((w, h));
+        }
+        if kind == b"VP8 " {
+            let w = u16::from_le_bytes([bytes[26], bytes[27]]) as u32 & 0x3FFF;
+            let h = u16::from_le_bytes([bytes[28], bytes[29]]) as u32 & 0x3FFF;
+            return Some((w, h));
+        }
+        if kind == b"VP8L" {
+            let b = &bytes[21..25];
+            let bits = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            return Some((w, h));
+        }
+    }
+    None
+}
+
+/* ------------------------ markdown 增强 ------------------------ */
+
+/// 给正文里的图片补上尺寸、懒加载；把指向视频的图片语法换成播放器
+pub fn enhance(html: &str, index: &MediaIndex) -> String {
+    if !html.contains("<img") {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len() + 256);
+    let mut rest = html;
+    let mut first_image = true;
+
+    while let Some(pos) = rest.find("<img") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = match after.find('>') {
+            Some(e) => e + 1,
+            None => {
+                out.push_str(after);
+                return out;
+            }
+        };
+        let tag = &after[..end];
+        let src = attr_value(tag, "src").unwrap_or_default();
+        let alt = attr_value(tag, "alt").unwrap_or_default();
+
+        if is_video_src(&src) {
+            let mut video = String::from("<video class=\"md-video\" controls preload=\"metadata\" playsinline");
+            video.push_str(&format!(" src=\"{}\"", escape(&src)));
+            if !alt.is_empty() {
+                video.push_str(&format!(" aria-label=\"{}\"", escape(&alt)));
+            }
+            video.push_str("></video>");
+            out.push_str(&video);
+            rest = &after[end..];
+            continue;
+        }
+
+        let rel = src.trim_start_matches("/uploads/");
+        let meta = index.get(rel);
+
+        let mut rebuilt = String::with_capacity(tag.len() + 96);
+        rebuilt.push_str("<img");
+        if !src.is_empty() {
+            rebuilt.push_str(&format!(" src=\"{}\"", escape(&src)));
+        }
+        if !alt.is_empty() && !tag.contains(" alt=") {
+            rebuilt.push_str(&format!(" alt=\"{}\"", escape(&alt)));
+        }
+        if let Some(meta) = &meta {
+            if meta.width > 0 && meta.height > 0 && !tag.contains(" width=") {
+                rebuilt.push_str(&format!(" width=\"{}\" height=\"{}\"", meta.width, meta.height));
+            }
+        }
+        let lazy = !first_image;
+        if lazy {
+            rebuilt.push_str(" loading=\"lazy\"");
+        } else {
+            rebuilt.push_str(" loading=\"eager\" fetchpriority=\"high\"");
+        }
+        if !tag.contains(" decoding=") {
+            rebuilt.push_str(" decoding=\"async\"");
+        }
+        rebuilt.push_str(" class=\"md-img\" />");
+        out.push_str(&rebuilt);
+        first_image = false;
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_video_src(src: &str) -> bool {
+    let lower = src.to_ascii_lowercase();
+    [".mp4", ".webm", ".mov", ".m4v", ".ogv"]
+        .iter()
+        .any(|ext| lower.contains(ext))
+}
+
+fn attr_value(tag: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=");
+    let pos = tag.find(&needle)?;
+    let after = &tag[pos + needle.len()..];
+    let quote = after.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let body = &after[1..];
+        let end = body.find(quote)?;
+        Some(body[..end].to_string())
+    } else {
+        let end = after.find(|c: char| c.is_whitespace() || c == '>').unwrap_or(after.len());
+        Some(after[..end].to_string())
+    }
+}
+
+fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// 只保留安全的相对路径片段，杜绝目录穿越与绝对路径
+pub fn safe_rel_path(path: &str) -> Option<String> {
+    if path.is_empty() || path.len() > 512 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        if part.starts_with('.') {
+            return None;
+        }
+        if !part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return None;
+        }
+        parts.push(part);
+    }
+    Some(parts.join("/"))
+}

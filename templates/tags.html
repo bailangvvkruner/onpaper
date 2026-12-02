@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+
+{% block title %}标签 · {{ site.title }}{% endblock %}
+{% block description %}按标签浏览全部文章{% endblock %}
+
+{% block content %}
+<section class="shell page-head">
+  <h1 class="page-title">标签</h1>
+  <p class="page-desc">共 {{ tags | length }} 个标签，{{ total }} 篇文章。</p>
+  <p class="page-hint">字号越大，这个主题下的文章越多。</p>
+</section>
+
+<section class="shell">
+  {% if tags %}
+  <ul class="tag-cloud">
+    {% for tag in tags %}
+    <li><a class="tag-chip" href="/tag/{{ tag.slug }}" style="--tag-size: {{ 14 + ([tag.count, 5] | min) * 2 }}px">{{ tag.name }}<span class="tag-count">{{ tag.count }}</span></a></li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty-state">还没有标签。</p>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+
+{% block title %}{{ post.title }} · {{ site.title }}{% endblock %}
+{% block description %}{{ post.html | plain | excerpt(140) }}{% endblock %}
+{% block ogtype %}article{% endblock %}
+{% block ogtitle %}{{ post.title }}{% endblock %}
+{% block ogdesc %}{{ post.html | plain | excerpt(140) }}{% endblock %}
+
+{% block content %}
+<div class="progress" aria-hidden="true"><span class="progress-bar"></span></div>
+
+<article class="post">
+  <header class="post-header">
+    <a class="back-link" href="/">← 全部文章</a>
+    <h1 class="post-title">{{ post.title }}</h1>
+    <div class="post-meta">
+      <time datetime="{{ post.date_iso }}">{{ post.date_text }}</time>
+      <span class="dot" aria-hidden="true">·</span>
+      <span>约 {{ post.minutes }} 分钟</span>
+      <span class="dot" aria-hidden="true">·</span>
+      <span>{{ post.characters }} 字</span>
+      {% if post.views > 0 %}
+      <span class="dot" aria-hidden="true">·</span>
+      <span>{{ post.views }} 次阅读</span>
+      {% endif %}
+    </div>
+    {% if post.tags %}
+    <ul class="tag-list">
+      {% for tag in post.tags %}<li><a class="tag" href="/tag/{{ tag.slug }}">{{ tag.name }}</a></li>{% endfor %}
+    </ul>
+    {% endif %}
+  </header>
+
+  {% if post.toc %}
+  <details class="toc-mobile">
+    <summary>本文目录 · {{ post.toc | length }} 节</summary>
+    <ol class="toc-list">
+      {% for item in post.toc %}
+      <li class="toc-item toc-l{{ item.level }}"><a href="#{{ item.id }}">{{ item.text }}</a></li>
+      {% endfor %}
+    </ol>
+  </details>
+  {% endif %}
+
+  <div class="post-layout shell">
+    <div class="prose" id="article">{{ post.html | safe }}</div>
+    <aside class="post-aside">
+      {% if post.toc %}
+      <nav class="toc" aria-label="文章目录">
+        <h2 class="toc-title">本文目录</h2>
+        <ol class="toc-list">
+          {% for item in post.toc %}
+          <li class="toc-item toc-l{{ item.level }}"><a href="#{{ item.id }}">{{ item.text }}</a></li>
+          {% endfor %}
+        </ol>
+      </nav>
+      {% endif %}
+    </aside>
+  </div>
+
+  {% if post.prev or post.next %}
+  <nav class="post-nav" aria-label="上下篇">
+    {% if post.prev %}
+    <a class="post-nav-item post-nav-prev" href="/post/{{ post.prev.slug }}">
+      <span class="post-nav-label">← 上一篇</span>
+      <span class="post-nav-title">{{ post.prev.title }}</span>
+    </a>
+    {% endif %}
+    {% if post.next %}
+    <a class="post-nav-item post-nav-next" href="/post/{{ post.next.slug }}">
+      <span class="post-nav-label">下一篇 →</span>
+      <span class="post-nav-title">{{ post.next.title }}</span>
+    </a>
+    {% endif %}
+  </nav>
+  {% endif %}
+</article>
+{% endblock %}

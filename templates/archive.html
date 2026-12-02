@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+
+{% block title %}归档 · {{ site.title }}{% endblock %}
+{% block description %}按时间倒序浏览全部文章{% endblock %}
+
+{% block content %}
+<section class="shell page-head">
+  <h1 class="page-title">归档</h1>
+  <p class="page-desc">按时间倒序，共 {{ total }} 篇。</p>
+</section>
+
+<section class="shell archive">
+  {% for year in years %}
+  <section class="archive-year">
+    <h2 class="year-title">{{ year.year }}<span class="year-count">{{ year.count }} 篇</span></h2>
+    <ul class="archive-list">
+      {% for post in year.posts %}
+      <li class="archive-item">
+        <time class="archive-date" datetime="{{ post.date_iso }}">{{ post.date_short }}</time>
+        <a class="archive-link" href="/post/{{ post.slug }}">{{ post.title }}</a>
+        <span class="archive-tags">{{ post.tags | map(attribute="name") | join(" · ") }}</span>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endfor %}
+  {% if not years %}<p class="empty-state">还没有文章。</p>{% endif %}
+</section>
+{% endblock %}

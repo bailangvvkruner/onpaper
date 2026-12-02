@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 单元测试与构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+
+      - name: cargo test
+        run: cargo test --release --locked
+
+      - name: cargo build
+        run: cargo build --release --locked
+
+      - name: 冒烟启动
+        run: |
+          mkdir -p /tmp/op-ci
+          ONPAPER_DATA=/tmp/op-ci ONPAPER_ADDR=127.0.0.1:18099 \
+          ONPAPER_ADMIN_PASS=admin ./target/release/onpaper &
+          for i in $(seq 1 40); do
+            curl -fsS http://127.0.0.1:18099/healthz && break
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18099/healthz
+          curl -fsS -o /dev/null -w "首页 %{http_code}\n" http://127.0.0.1:18099/
+          curl -fsS -o /dev/null -w "订阅 %{http_code}\n" http://127.0.0.1:18099/feed.xml
+
+  docker:
+    name: Docker 镜像构建
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: 构建镜像（不推送）
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: onpaper:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: 容器内冒烟测试
+        run: |
+          docker run -d --name op-ci -p 8080:8080 \
+            -e ONPAPER_ADMIN_PASS=admin -e ONPAPER_ADMIN_USER=admin onpaper:ci
+          for i in $(seq 1 40); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/healthz || true)
+            [ "$code" = "200" ] && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/healthz
+          curl -fsS -o /dev/null -w "首页 %{http_code}\n" http://127.0.0.1:8080/
+          docker logs op-ci | tail -20
+          docker rm -f op-ci

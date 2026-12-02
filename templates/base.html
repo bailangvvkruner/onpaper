@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>{% block title %}{{ site.title }} · {{ site.tagline }}{% endblock %}</title>
+<meta name="description" content="{% block description %}{{ site.description }}{% endblock %}">
+<meta name="author" content="{{ site.author }}">
+<meta name="generator" content="OnPaper · Rust">
+<meta name="theme-color" content="#fbf9f5" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#141311" media="(prefers-color-scheme: dark)">
+<meta property="og:site_name" content="{{ site.title }}">
+<meta property="og:type" content="{% block ogtype %}website{% endblock %}">
+<meta property="og:title" content="{% block ogtitle %}{{ site.title }}{% endblock %}">
+<meta property="og:description" content="{% block ogdesc %}{{ site.description }}{% endblock %}">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="alternate" type="application/rss+xml" title="{{ site.title }}" href="/feed.xml">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/assets/icon-192.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="stylesheet" href="/assets/style.css">
+<script src="/assets/theme.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">跳到正文</a>
+<header class="site-header">
+  <div class="shell header-inner">
+    <a class="brand" href="/">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">{{ site.title }}</span>
+    </a>
+    <nav class="site-nav" aria-label="主导航">
+      <a href="/"{% if nav == "home" %} class="is-active" aria-current="page"{% endif %}>文章</a>
+      <a href="/archive"{% if nav == "archive" %} class="is-active" aria-current="page"{% endif %}>归档</a>
+      <a href="/tags"{% if nav == "tags" %} class="is-active" aria-current="page"{% endif %}>标签</a>
+      <a href="/search"{% if nav == "search" %} class="is-active" aria-current="page"{% endif %}>搜索</a>
+      <button class="theme-toggle" type="button" aria-label="切换深色模式" title="切换深色模式">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <g class="icon-sun" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+            <path d="M12 4.5v-2M12 21.5v-2M4.5 12h-2M21.5 12h-2M6.7 6.7 5.3 5.3M18.7 18.7l-1.4-1.4M17.3 6.7l1.4-1.4M5.3 18.7l1.4-1.4"/>
+            <circle cx="12" cy="12" r="4"/>
+          </g>
+          <path class="icon-moon" d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+        </svg>
+      </button>
+    </nav>
+  </div>
+</header>
+<main id="main">
+{% block content %}{% endblock %}
+</main>
+<footer class="site-footer">
+  <div class="shell footer-inner">
+    <p class="footer-text">© {{ site.author }} · {{ site.footer }}</p>
+    <p class="footer-meta">
+      <a href="/p/about">关于</a>
+      <span class="dot">·</span>
+      <a href="/feed.xml">RSS</a>
+      <span class="dot">·</span>
+      <a href="/sitemap.xml">Sitemap</a>
+      <span class="dot">·</span>
+      <span>OnPaper</span>
+    </p>
+  </div>
+</footer>
+<script src="/assets/app.js" defer></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

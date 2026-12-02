@@ -1,0 +1,434 @@
+mod admin;
+mod archive;
+mod backup;
+mod guard;
+mod importer;
+mod markdown;
+mod media;
+mod model;
+mod render;
+mod safe;
+mod sanitize;
+mod security;
+mod seed;
+mod smart;
+mod store;
+mod util;
+mod views;
+mod web;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use arc_swap::ArcSwap;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::{header, HeaderName, HeaderValue};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::Router;
+use minijinja::Environment;
+
+use model::SiteData;
+
+pub struct Config {
+    pub addr: SocketAddr,
+    pub data_dir: PathBuf,
+    pub base_url: String,
+    pub admin_user: String,
+    pub admin_pass: Option<String>,
+    /// 只有显式开启时才信任 X-Forwarded-For，默认关闭以防限流被绕过
+    pub trust_proxy: bool,
+    /// base_url 是 https 时给 Cookie 加 Secure、给响应加 HSTS
+    pub secure: bool,
+    /// 是否在响应头里带 Server-Timing（默认关闭，格式化浮点数在热路径上很贵）
+    pub timing: bool,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: Arc<Config>,
+    pub store: Arc<store::Store>,
+    pub data: Arc<ArcSwap<SiteData>>,
+    pub cache: Arc<render::PageCache>,
+    pub env: Arc<Environment<'static>>,
+    pub assets: Arc<render::Assets>,
+    pub media: Arc<media::MediaIndex>,
+    pub sessions: Arc<security::SessionStore>,
+    pub login: Arc<guard::LoginGuard>,
+    pub shield: Arc<guard::Shield>,
+    pub views: Arc<views::ViewCounter>,
+    pub started: Instant,
+}
+
+impl AppState {
+    /// 写操作之后重建内存索引并清空页面缓存
+    pub fn reload(&self) {
+        match store::load_site(&self.store) {
+            Ok(data) => {
+                self.data.store(Arc::new(data));
+                self.cache.clear();
+                // 后台重新预热，让第一位访客也命中缓存
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let state = self.clone();
+                    handle.spawn_blocking(move || web::prewarm(&state));
+                }
+            }
+            Err(err) => tracing::error!("重建索引失败: {err:#}"),
+        }
+    }
+
+    pub fn base_url(&self) -> String {
+        let data = self.data.load();
+        let configured = data.settings.base_url.trim();
+        if configured.is_empty() {
+            self.cfg.base_url.clone()
+        } else {
+            configured.trim_end_matches('/').to_string()
+        }
+    }
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+fn env_flag(key: &str) -> bool {
+    matches!(
+        env_or(key, "").trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "onpaper=info,tower_http=warn".into()),
+        )
+        .with_target(false)
+        .compact()
+        .init();
+
+    // panic 只影响当前请求：记录位置，别让 stderr 里只剩一段裸 panic 输出
+    std::panic::set_hook(Box::new(|info| {
+        let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "未知错误".to_string());
+        tracing::error!(target: "onpaper::panic", "请求处理中断 @ {}：{}", at, msg);
+    }));
+
+    let workers = std::env::var("ONPAPER_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_name("onpaper-worker")
+        .enable_all()
+        .build()?;
+
+    tracing::info!("运行时启动：{workers} 个工作线程");
+    runtime.block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
+    let data_dir = PathBuf::from(env_or("ONPAPER_DATA", "./data"));
+    std::fs::create_dir_all(&data_dir)?;
+
+    let addr: SocketAddr = env_or("ONPAPER_ADDR", "0.0.0.0:8080").parse()?;
+    let base_url = env_or("ONPAPER_BASE_URL", "http://127.0.0.1:8080");
+    let admin_user = env_or("ONPAPER_ADMIN_USER", "admin");
+    let admin_pass = std::env::var("ONPAPER_ADMIN_PASS").ok();
+
+    let store = store::Store::open(&data_dir)?;
+    let settings = store::ensure_settings(&store)?;
+
+    let seeded = store::seed_if_empty(&store)?;
+    if seeded {
+        tracing::info!("首次启动，已写入演示内容");
+    }
+
+    // 创建管理员账号；未指定密码时随机生成并落盘
+    let created = store::ensure_admin(
+        &store,
+        &admin_user,
+        admin_pass.as_deref().unwrap_or("__random__"),
+    )?;
+    let mut generated = None;
+    if created && admin_pass.is_none() {
+        let password = security::random_hex(6);
+        let hash = security::hash_password(&password)?;
+        store.save_user(&model::User {
+            username: admin_user.clone(),
+            password_hash: hash,
+            created_at: util::now_secs(),
+        })?;
+        std::fs::write(data_dir.join("initial-admin.txt"), format!("{admin_user}\n{password}\n"))?;
+        generated = Some(password);
+    }
+
+    let site = store::load_site(&store)?;
+    let templates_dir = std::env::current_dir()?.join("templates");
+    let assets_dir = std::env::current_dir()?.join("assets");
+    if !templates_dir.exists() {
+        tracing::error!("找不到模板目录: {}", templates_dir.display());
+    }
+    let env_handle = render::templates(&templates_dir)?;
+    // 预热一次，尽早暴露模板语法错误
+    let _ = env_handle.get_template("index.html").map(|t| t.source().len());
+
+    let assets = render::Assets::load(&assets_dir)?;
+    let media_index = Arc::new(media::MediaIndex::load(&data_dir));
+    let secure = base_url.starts_with("https://");
+
+    let state = AppState {
+        cfg: Arc::new(Config {
+            addr,
+            data_dir: data_dir.clone(),
+            base_url: base_url.clone(),
+            admin_user: admin_user.clone(),
+            admin_pass: admin_pass.clone(),
+            trust_proxy: env_flag("ONPAPER_TRUST_PROXY"),
+            secure,
+            timing: env_flag("ONPAPER_TIMING"),
+        }),
+        store: store.clone(),
+        data: Arc::new(ArcSwap::from_pointee(site)),
+        cache: render::PageCache::new(),
+        env: Arc::new(env_handle),
+        assets: Arc::new(assets),
+        media: media_index,
+        sessions: security::SessionStore::new(store.clone(), secure),
+        login: guard::LoginGuard::new(),
+        shield: guard::Shield::new(
+            env_or("ONPAPER_RATE_DYNAMIC", "600").parse().unwrap_or(600),
+            env_or("ONPAPER_RATE_ASSETS", "2400").parse().unwrap_or(2400),
+        ),
+        views: Arc::new(views::ViewCounter::new()),
+        started: Instant::now(),
+    };
+
+    // 后台任务：每小时清理过期会话 + 登录失败计数
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                ticker.tick().await;
+                let removed = state.sessions.gc();
+                state.login.gc();
+                if removed > 0 {
+                    tracing::info!("清理过期会话 {removed} 条");
+                }
+            }
+        });
+    }
+
+    // 后台任务：每日本地快照，保留最近 7 份
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            loop {
+                let data = state.data.load_full();
+                match backup::write_snapshot(&state.cfg.data_dir, &data, &state.media.list()) {
+                    Ok(name) => tracing::info!("已生成每日快照 {name}"),
+                    Err(err) => tracing::warn!("生成快照失败: {err:#}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+            }
+        });
+    }
+
+    // 启动即预热：所有公开页面提前渲染 + 预压缩，首位访客也是缓存命中
+    {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || web::prewarm(&state));
+    }
+
+    // 后台默认只允许 8MB 表单；上传与导入各自放宽，避免一个全局 600MB 的口子
+    let protected = Router::new()
+        .route("/admin", get(admin::dashboard))
+        .route("/admin/posts", get(admin::posts_list))
+        .route("/admin/posts/new", get(admin::post_new))
+        .route("/admin/posts/{id}/edit", get(admin::post_edit))
+        .route("/admin/posts/save", post(admin::post_save))
+        .route("/admin/posts/{id}/delete", post(admin::post_delete))
+        .route("/admin/preview", post(admin::preview))
+        .route("/admin/media", get(admin::media_page))
+        .route("/admin/media/delete", post(admin::media_delete))
+        .route("/admin/import", get(admin::import_page))
+        .route(
+            "/admin/import/smart",
+            post(admin::smart_preview).layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
+        )
+        .route(
+            "/admin/import/format",
+            post(admin::smart_format).layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
+        )
+        .route("/admin/backup", get(admin::backup_page))
+        .route("/admin/backup/snapshot", post(admin::backup_snapshot))
+        .route("/admin/backup/file/{name}", get(admin::backup_download))
+        .route("/admin/backup/export.json", get(admin::backup_json))
+        .route("/admin/backup/export.zip", get(admin::backup_zip))
+        .route(
+            "/admin/backup/import",
+            post(admin::backup_import).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
+        .route("/admin/settings", get(admin::settings_page))
+        .route("/admin/settings/save", post(admin::settings_save))
+        .route("/admin/password", post(admin::password_save))
+        .route(
+            "/admin/upload",
+            post(admin::upload).layer(DefaultBodyLimit::max(600 * 1024 * 1024)),
+        )
+        .route("/admin/cache/clear", post(admin::cache_clear))
+        .route("/admin/logout", post(admin::logout))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(state.clone(), admin::require_admin));
+
+    let app = Router::new()
+        .route("/", get(web::index))
+        .route("/page/{page}", get(web::index))
+        .route("/post/{slug}", get(web::post_detail))
+        .route("/p/{slug}", get(web::page_detail))
+        .route("/tag/{slug}", get(web::tag_detail))
+        .route("/tags", get(web::tags_index))
+        .route("/archive", get(web::archive))
+        .route("/search", get(web::search))
+        .route("/feed.xml", get(web::feed))
+        // 老读者的订阅地址五花八门，别名一律指向同一个 feed，
+        // 从 WordPress / Hexo 迁过来的订阅不会断
+        .route("/rss.xml", get(web::feed))
+        .route("/atom.xml", get(web::feed))
+        .route("/feed", get(web::feed))
+        .route("/rss", get(web::feed))
+        .route("/sitemap.xml", get(web::sitemap))
+        .route("/robots.txt", get(web::robots))
+        .route("/manifest.webmanifest", get(web::manifest))
+        .route("/favicon.svg", get(web::favicon))
+        .route("/favicon.ico", get(web::favicon))
+        .route("/healthz", get(web::health))
+        .route("/assets/{*path}", get(web::asset))
+        .route("/uploads/{*path}", get(web::upload_file))
+        .route("/admin/login", get(admin::login_page).post(admin::login_submit))
+        .merge(protected)
+        .fallback(web::fallback)
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(state.clone(), security_headers))
+        // 最外层：被限速拦下的请求连模板渲染、安全头拼装的成本都不用付
+        .layer(middleware::from_fn_with_state(state.clone(), guard::shield_middleware))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+
+    tracing::info!("──────────────────────────────────────────");
+    tracing::info!("  纸上 · OnPaper 已启动");
+    tracing::info!("  监听      http://{addr}");
+    tracing::info!("  数据目录  {}", data_dir.display());
+    tracing::info!("  站点标题  {}", settings.title);
+    tracing::info!("  管理员    {admin_user}");
+    if let Some(password) = generated {
+        tracing::warn!("  初始密码  {password}   （已写入 data/initial-admin.txt）");
+    }
+    tracing::info!("  演示数据  {}", if seeded { "已写入" } else { "已存在，跳过" });
+    tracing::info!(
+        "  反向代理  {}",
+        if env_flag("ONPAPER_TRUST_PROXY") { "信任 X-Forwarded-For" } else { "不信任转发头（直连部署）" }
+    );
+    tracing::info!("──────────────────────────────────────────");
+
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
+
+    tracing::info!("服务已优雅退出");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("收到退出信号，正在停止接收新请求");
+}
+
+/// 统一安全响应头 + 服务端耗时
+async fn security_headers(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let started = if state.cfg.timing { Some(Instant::now()) } else { None };
+    // 静态资源不需要文档级安全头，少写 5 个头就少 5 次哈希插入
+    let lean = req.uri().path().starts_with("/assets/");
+    let mut res = next.run(req).await;
+
+    let headers = res.headers_mut();
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if !lean {
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        );
+        headers.insert(
+            HeaderName::from_static("permissions-policy"),
+            HeaderValue::from_static("geolocation=(), microphone=(), camera=(), payment=()"),
+        );
+        headers.insert(
+            HeaderName::from_static("cross-origin-opener-policy"),
+            HeaderValue::from_static("same-origin"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-dns-prefetch-control"),
+            HeaderValue::from_static("off"),
+        );
+        // 前台与后台统一收紧：内联脚本已外置，不再需要 unsafe-inline
+        if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+            headers.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; \
+                     style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; \
+                     base-uri 'self'; form-action 'self'; frame-ancestors 'self'",
+                ),
+            );
+        }
+    }
+    if state.cfg.secure {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
+    if let Some(started) = started {
+        if let Ok(value) = HeaderValue::from_str(&format!("total;dur={:.1}", started.elapsed().as_secs_f64() * 1000.0)) {
+            headers.insert(HeaderName::from_static("server-timing"), value);
+        }
+    }
+    res
+}

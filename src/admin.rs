@@ -1,0 +1,1527 @@
+use std::net::SocketAddr;
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Extension, Multipart, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::Form;
+use minijinja::context;
+use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
+
+use crate::model::*;
+use crate::security::{self, CSRF_COOKIE, SESSION_COOKIE};
+use crate::{backup, guard, importer, markdown, media, render, smart, store, util, AppState};
+
+/// 单次上传上限（视频也够用）
+const MAX_UPLOAD: u64 = 512 * 1024 * 1024;
+/// 备份导入上限。超过这个体积的备份基本是打包了媒体文件的整站，应该走文件系统。
+const MAX_IMPORT: usize = 90 * 1024 * 1024;
+/// 单篇文章正文上限
+const MAX_CONTENT: usize = 4 * 1024 * 1024;
+/// 智能粘贴的正文上限
+const MAX_PASTE: usize = 4 * 1024 * 1024;
+/// 标题、摘要这类短字段的上限
+const MAX_TITLE: usize = 200;
+const MAX_EXCERPT: usize = 600;
+const MAX_LEAD: usize = 1200;
+const MAX_SETTING: usize = 400;
+
+#[derive(Debug, Clone)]
+pub struct AdminUser {
+    pub username: String,
+    pub token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoginForm {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PostForm {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default)]
+    pub lead: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub tags: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub _csrf: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SettingsForm {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub tagline: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub footer: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub per_page: String,
+    #[serde(default)]
+    pub hero_kicker: String,
+    #[serde(default)]
+    pub hero_title: String,
+    #[serde(default)]
+    pub _csrf: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PasswordForm {
+    #[serde(default)]
+    pub current: String,
+    #[serde(default)]
+    pub next: String,
+    #[serde(default)]
+    pub confirm: String,
+    #[serde(default)]
+    pub _csrf: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PreviewForm {
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub _csrf: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MediaDeleteForm {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub _csrf: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BackupQuery {
+    pub ok: Option<String>,
+    pub error: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CsrfForm {
+    #[serde(default)]
+    pub _csrf: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SmartForm {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub _csrf: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportQuery {
+    pub ok: Option<String>,
+    pub error: Option<String>,
+    pub detail: Option<String>,
+    pub source: Option<String>,
+    pub added: Option<usize>,
+    pub updated: Option<usize>,
+    pub skipped: Option<usize>,
+    pub media: Option<usize>,
+    pub warn: Option<String>,
+}
+
+/* ---------------------------- 鉴权中间件 ---------------------------- */
+
+pub async fn require_admin(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
+    let token = security::cookie_value(req.headers(), SESSION_COOKIE);
+    if let Some(token) = token {
+        if let Some(session) = st.sessions.get(&token) {
+            req.extensions_mut().insert(AdminUser { username: session.user, token });
+            return next.run(req).await;
+        }
+    }
+    if req.method() == axum::http::Method::GET {
+        Redirect::to("/admin/login").into_response()
+    } else {
+        render::error_page(StatusCode::UNAUTHORIZED, "登录已失效，请重新登录")
+    }
+}
+
+fn csrf_ok(headers: &HeaderMap, token: &str) -> bool {
+    match security::cookie_value(headers, CSRF_COOKIE) {
+        Some(cookie) if !cookie.is_empty() => security::constant_time_eq(&cookie, token),
+        _ => false,
+    }
+}
+
+fn csrf_from(headers: &HeaderMap) -> String {
+    security::cookie_value(headers, CSRF_COOKIE).unwrap_or_default()
+}
+
+/// 取真实客户端 IP（转发头只在显式信任时采信，见 `guard::real_ip`）。
+/// 目前只有登录路径需要，保留成薄封装避免各处重复拼装。
+#[allow(dead_code)]
+fn client_ip(headers: &HeaderMap, addr: SocketAddr, trust_proxy: bool) -> String {
+    guard::real_ip(headers, addr, trust_proxy).to_string()
+}
+
+fn admin_page(st: &AppState, name: &str, ctx: minijinja::Value) -> Response {
+    match render::render(st, name, ctx) {
+        Ok(html) => render::html_response(html, "no-store"),
+        Err(err) => {
+            tracing::error!("后台页面渲染失败 {name}: {err:#}");
+            render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "后台页面渲染失败")
+        }
+    }
+}
+
+fn redirect_with(path: &str, ok: &str) -> Response {
+    Redirect::to(&format!("{path}?ok={ok}")).into_response()
+}
+
+/* ------------------------------ 登录 ------------------------------ */
+
+pub async fn login_page(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(token) = security::cookie_value(&headers, SESSION_COOKIE) {
+        if st.sessions.get(&token).is_some() {
+            return Redirect::to("/admin").into_response();
+        }
+    }
+    let data = st.data.load_full();
+    admin_page(
+        &st,
+        "admin/login.html",
+        context! { site => &data.settings, error => false },
+    )
+}
+
+pub async fn login_submit(
+    State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    let ip = guard::real_ip(&headers, addr, st.cfg.trust_proxy);
+    let key = ip.to_string();
+    let data = st.data.load_full();
+    let settings = &data.settings;
+
+    // 超长输入直接拒，不让它进入哈希计算
+    if form.username.len() > 64 || form.password.len() > 256 || form.username.trim().is_empty() {
+        tracing::warn!(target: "security", %ip, "登录字段格式异常");
+        return login_reject(&st, settings, "用户名或密码不正确", None);
+    }
+
+    // 一、这个来源 / 这个账号还能不能试
+    let verdict = st.login.check(&key, &form.username);
+    if let Some(secs) = verdict.retry_after {
+        tracing::warn!(
+            target: "security",
+            %ip,
+            account = %form.username,
+            reason = verdict.reason,
+            retry_after = secs,
+            "登录请求被拦截"
+        );
+        return login_reject(&st, settings, "尝试次数过多，请稍后再试", Some(secs));
+    }
+
+    // 二、Argon2 并发闸门。每次校验 19MB 内存，不限并发就等于送对手一个内存炸弹。
+    let Some(_permit) = st.login.permit() else {
+        tracing::warn!(target: "security", %ip, "登录并发超限");
+        return login_reject(&st, settings, "登录请求过于密集，请稍后再试", Some(2));
+    };
+
+    let username = form.username.trim().to_string();
+    let password = form.password.clone();
+    let store = st.store.clone();
+    let guard_handle = st.login.clone();
+    // Argon2 是 CPU + 内存密集操作，放到阻塞线程池，避免卡住运行时工作线程
+    let (user, ok) = tokio::task::spawn_blocking(move || match store.user(&username) {
+        Ok(Some(user)) => {
+            let ok = security::verify_password(&user.password_hash, &password);
+            (Some(user), ok)
+        }
+        // 账号不存在也跑一次等价开销的校验，响应时间不泄露账号是否存在
+        _ => {
+            guard_handle.fake_verify(&password);
+            (None, false)
+        }
+    })
+    .await
+    .unwrap_or((None, false));
+
+    if user.is_none() || !ok {
+        let (ip_hits, user_hits) = st.login.fail(&key, &form.username);
+        tracing::warn!(
+            target: "security",
+            %ip,
+            account = %form.username,
+            ip_failures = ip_hits,
+            account_failures = user_hits,
+            "登录失败"
+        );
+        return login_reject(&st, settings, "用户名或密码不正确", None);
+    }
+
+    st.login.success(&key, &form.username);
+    let username = user.map(|u| u.username).unwrap_or_default();
+    let token = match st.sessions.create(&username) {
+        Ok(token) => token,
+        Err(err) => {
+            tracing::error!("创建会话失败: {err:#}");
+            return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "登录失败，请稍后重试");
+        }
+    };
+    let csrf = security::random_hex(24);
+    tracing::info!(target: "security", %ip, account = %username, "登录成功");
+
+    let mut res = Redirect::to("/admin").into_response();
+    let h = res.headers_mut();
+    h.append(
+        header::SET_COOKIE,
+        security::cookie_header(SESSION_COOKIE, &token, security::SESSION_TTL, true, st.sessions.secure_cookie),
+    );
+    h.append(
+        header::SET_COOKIE,
+        security::cookie_header(CSRF_COOKIE, &csrf, security::SESSION_TTL, false, st.sessions.secure_cookie),
+    );
+    res
+}
+
+/// 登录失败统一出口：文案一致、状态码可带 Retry-After，不给探测者额外信息
+fn login_reject(
+    st: &AppState,
+    settings: &Settings,
+    message: &str,
+    retry_after: Option<u64>,
+) -> Response {
+    let mut res = admin_page(
+        st,
+        "admin/login.html",
+        context! { site => settings, error => true, message => message },
+    );
+    if let Some(secs) = retry_after {
+        *res.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+            res.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+    }
+    res
+}
+
+pub async fn logout(
+    State(st): State<AppState>,
+    Extension(user): Extension<AdminUser>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    // 退出同样是写操作：没有 CSRF 时，攻击者能用一张外部表单把管理员踢下线
+    if !csrf_ok(&headers, &form._csrf) {
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
+    }
+    let mut res = Redirect::to("/admin/login").into_response();
+    st.sessions.destroy(&user.token);
+    let h = res.headers_mut();
+    h.append(header::SET_COOKIE, security::clear_cookie(SESSION_COOKIE));
+    h.append(header::SET_COOKIE, security::clear_cookie(CSRF_COOKIE));
+    res
+}
+
+/* ----------------------------- 仪表盘 ----------------------------- */
+
+pub async fn dashboard(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+) -> Response {
+    let user = auth.username;
+    let csrf = csrf_from(&headers);
+    let data = st.data.load_full();
+    let (hits, misses, entries) = st.cache.stats();
+    let hit_rate = if hits + misses > 0 { (hits * 100) / (hits + misses) } else { 0 };
+    let (media_count, media_bytes, _, _) = st.media.stats();
+
+    let recent: Vec<PostCard> = data
+        .posts
+        .iter()
+        .take(5)
+        .map(|p| PostCard {
+            id: p.id.clone(),
+            slug: p.slug.clone(),
+            title: p.title.clone(),
+            excerpt: p.excerpt.clone(),
+            date_text: util::fmt_date_zh(p.sort_ts()),
+            date_iso: util::fmt_iso(p.sort_ts()),
+            date_short: util::fmt_short(p.sort_ts()),
+            minutes: markdown::reading_minutes(&markdown::plain_text(&p.content)),
+            tags: vec![],
+            views: st.views.of(&p.id),
+        })
+        .collect();
+
+    let top: Vec<serde_json::Value> = st
+        .views
+        .top(5)
+        .into_iter()
+        .filter_map(|(id, count)| {
+            data.by_id.get(&id).map(|p| {
+                serde_json::json!({ "title": p.title, "slug": p.slug, "count": count })
+            })
+        })
+        .collect();
+
+    admin_page(
+        &st,
+        "admin/dashboard.html",
+        context! {
+            site => &data.settings,
+            user => user,
+            csrf => csrf,
+            active => "dashboard",
+            stats => context! {
+                posts => data.posts.len(),
+                drafts => data.drafts.len(),
+                pages => data.pages.len(),
+                tags => data.tags.len(),
+                hits => hits,
+                misses => misses,
+                hit_rate => hit_rate,
+                cached => entries,
+                uptime => util::human_uptime(st.started.elapsed().as_secs()),
+                views => st.views.total(),
+                db_size => util::human_size(st.store.db_size()),
+                media_count => media_count,
+                media_size => util::human_size(media_bytes),
+            },
+            recent => recent,
+            top => top,
+        },
+    )
+}
+
+/* ------------------------------ 文章 ------------------------------ */
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OkQuery {
+    pub ok: Option<String>,
+}
+
+pub async fn posts_list(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    let user = auth.username;
+    let csrf = csrf_from(&headers);
+    let data = st.data.load_full();
+    let filter = q.status.clone().unwrap_or_default();
+
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    let iter: Vec<&Post> = match filter.as_str() {
+        "draft" => data.drafts.iter().collect(),
+        "page" => data.pages.iter().collect(),
+        _ => data.posts.iter().collect(),
+    };
+    for post in iter {
+        rows.push(serde_json::json!({
+            "id": post.id,
+            "slug": post.slug,
+            "title": post.title,
+            "status": post.status,
+            "kind": post.kind,
+            "date": util::fmt_datetime(post.sort_ts()),
+            "tag_text": post.tags.join(" · "),
+            "views": st.views.of(&post.id),
+        }));
+    }
+
+    admin_page(
+        &st,
+        "admin/posts.html",
+        context! {
+            site => &data.settings,
+            user => user,
+            csrf => csrf,
+            active => "posts",
+            rows => rows,
+            filter => filter,
+            counts => context! {
+                published => data.posts.len(),
+                drafts => data.drafts.len(),
+                pages => data.pages.len(),
+            },
+        },
+    )
+}
+
+pub async fn post_new(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+) -> Response {
+    let user = auth.username;
+    let csrf = csrf_from(&headers);
+    let data = st.data.load_full();
+    admin_page(
+        &st,
+        "admin/edit.html",
+        context! {
+            site => &data.settings,
+            user => user,
+            csrf => csrf,
+            active => "posts",
+            post => serde_json::json!({
+                "id": "", "title": "", "slug": "", "excerpt": "", "lead": "",
+                "content": "", "tags": "", "status": "published", "kind": "post",
+            }),
+            is_new => true,
+            message => "",
+        },
+    )
+}
+
+pub async fn post_edit(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+    Path(id): Path<String>,
+    Query(q): Query<OkQuery>,
+) -> Response {
+    let user = auth.username;
+    let csrf = csrf_from(&headers);
+    let data = st.data.load_full();
+    let post = match data.by_id.get(&id) {
+        Some(p) => p.clone(),
+        None => return render::error_page(StatusCode::NOT_FOUND, "文章不存在"),
+    };
+    admin_page(
+        &st,
+        "admin/edit.html",
+        context! {
+            site => &data.settings,
+            user => user,
+            csrf => csrf,
+            active => "posts",
+            post => serde_json::json!({
+                "id": post.id,
+                "title": post.title,
+                "slug": post.slug,
+                "excerpt": post.excerpt,
+                "lead": post.lead,
+                "content": post.content,
+                "tags": post.tags.join(", "),
+                "status": post.status,
+                "kind": post.kind,
+            }),
+            is_new => false,
+            ok => q.ok.is_some(),
+            message => "",
+        },
+    )
+}
+
+pub async fn post_save(State(st): State<AppState>, headers: HeaderMap, Form(form): Form<PostForm>) -> Response {
+    if !csrf_ok(&headers, &form._csrf) {
+        tracing::warn!(target: "security", "文章保存 CSRF 校验失败");
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试");
+    }
+    if form.title.trim().is_empty() {
+        return render::error_page(StatusCode::BAD_REQUEST, "标题不能为空");
+    }
+    // 长度上限：防止一次表单把数据库撑爆，也让列表页渲染保持可控
+    if form.title.chars().count() > MAX_TITLE {
+        return render::error_page(StatusCode::BAD_REQUEST, "标题过长（上限 200 字）");
+    }
+    if form.slug.chars().count() > MAX_TITLE {
+        return render::error_page(StatusCode::BAD_REQUEST, "别名过长（上限 200 字）");
+    }
+    if form.excerpt.len() > MAX_EXCERPT {
+        return render::error_page(StatusCode::BAD_REQUEST, "摘要过长（上限 600 字节）");
+    }
+    if form.lead.len() > MAX_LEAD {
+        return render::error_page(StatusCode::BAD_REQUEST, "引言过长（上限 1200 字节）");
+    }
+    if form.content.len() > MAX_CONTENT {
+        return render::error_page(StatusCode::PAYLOAD_TOO_LARGE, "正文过长（上限 4MB）");
+    }
+
+    let now = util::now_secs();
+    let mut post = if form.id.trim().is_empty() {
+        Post {
+            id: store::new_id(),
+            slug: String::new(),
+            title: String::new(),
+            excerpt: String::new(),
+            content: String::new(),
+            tags: vec![],
+            status: STATUS_PUBLISHED.into(),
+            kind: KIND_POST.into(),
+            created_at: now,
+            updated_at: now,
+            published_at: 0,
+            views: 0,
+            lead: String::new(),
+        }
+    } else {
+        match st.store.get_post(form.id.trim()) {
+            Ok(Some(p)) => p,
+            _ => return render::error_page(StatusCode::NOT_FOUND, "文章不存在"),
+        }
+    };
+
+    let desired_slug = if form.slug.trim().is_empty() { &form.title } else { &form.slug };
+    let slug = match store::unique_slug(&st.store, desired_slug, Some(post.id.as_str())) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::error!("生成 slug 失败: {err:#}");
+            return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
+        }
+    };
+
+    post.title = form.title.trim().to_string();
+    post.slug = slug;
+    post.content = form.content.clone();
+    post.tags = store::parse_tags(&form.tags);
+    post.lead = form.lead.trim().to_string();
+    post.kind = store::kind_or_default(form.kind.trim()).to_string();
+    post.status = store::status_or_default(form.status.trim()).to_string();
+    post.updated_at = now;
+
+    let plain = markdown::plain_text(&post.content);
+    post.excerpt = if form.excerpt.trim().is_empty() {
+        markdown::excerpt_from(&plain, 90)
+    } else {
+        form.excerpt.trim().to_string()
+    };
+
+    if post.status == STATUS_PUBLISHED && post.published_at == 0 {
+        post.published_at = now;
+    }
+
+    if let Err(err) = st.store.put_post(&post) {
+        tracing::error!("保存文章失败: {err:#}");
+        return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
+    }
+    st.reload();
+
+    Redirect::to(&format!("/admin/posts/{}/edit?ok=1", post.id)).into_response()
+}
+
+pub async fn post_delete(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<PostForm>,
+) -> Response {
+    if !csrf_ok(&headers, &form._csrf) {
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
+    }
+    if let Ok(Some(post)) = st.store.get_post(&id) {
+        if let Err(err) = st.store.delete_post(&post) {
+            tracing::error!("删除文章失败: {err:#}");
+        }
+    }
+    st.reload();
+    Redirect::to("/admin/posts").into_response()
+}
+
+/// 编辑器实时预览：返回渲染后的 HTML 片段。
+/// 虽然只有登录态能调用，但仍然校验 CSRF —— 预览会把用户输入渲染成 HTML，
+/// 少了这一层就是一条「管理员会话 + 外部表单」的注入链。
+pub async fn preview(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<PreviewForm>,
+) -> Response {
+    if !csrf_ok(&headers, &form._csrf) {
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试");
+    }
+    if form.content.len() > MAX_CONTENT {
+        return render::error_page(StatusCode::PAYLOAD_TOO_LARGE, "正文过长（上限 4MB）");
+    }
+    let (html, _toc) = markdown::render(&form.content);
+    let html = media::enhance(&html, &st.media);
+    let body = serde_json::json!({ "html": html });
+    let mut res = Response::new(Body::from(body.to_string()));
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/* ------------------------------ 设置 ------------------------------ */
+
+pub async fn settings_page(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+    Query(q): Query<OkQuery>,
+) -> Response {
+    let user = auth.username;
+    let csrf = csrf_from(&headers);
+    let data = st.data.load_full();
+    admin_page(
+        &st,
+        "admin/settings.html",
+        context! {
+            site => &data.settings,
+            user => user,
+            csrf => csrf,
+            active => "settings",
+            ok => q.ok.is_some(),
+            error => "",
+        },
+    )
+}
+
+pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(form): Form<SettingsForm>) -> Response {
+    if !csrf_ok(&headers, &form._csrf) {
+        tracing::warn!(target: "security", "设置保存 CSRF 校验失败");
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
+    }
+    let mut settings = st.store.settings().ok().flatten().unwrap_or_default();
+    // 设置项会进 <title>、meta description 与页脚，长度必须封顶
+    settings.title = if form.title.trim().is_empty() {
+        settings.title
+    } else {
+        limited(&form.title, 60)
+    };
+    settings.tagline = limited(&form.tagline, 120);
+    settings.description = limited(&form.description, 300);
+    settings.author = limited(&form.author, 40);
+    settings.footer = limited(&form.footer, 120);
+    settings.base_url = limited(&sanitize_base_url(&form.base_url), MAX_SETTING);
+    settings.hero_kicker = limited(&form.hero_kicker, 60);
+    settings.hero_title = limited(&form.hero_title, 120);
+    settings.per_page = form.per_page.trim().parse::<usize>().unwrap_or(8).clamp(1, 50);
+    settings.updated_at = util::now_secs();
+
+    if let Err(err) = st.store.save_settings(&settings) {
+        tracing::error!("保存设置失败: {err:#}");
+        return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
+    }
+    st.reload();
+    redirect_with("/admin/settings", "1")
+}
+
+fn sanitize_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    }
+}
+
+/// 按字符边界截断到 max 字节，绝不切坏多字节字符
+fn limited(raw: &str, max: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max {
+        return trimmed.to_string();
+    }
+    let mut out = String::with_capacity(max);
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > max {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub async fn password_save(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+    Form(form): Form<PasswordForm>,
+) -> Response {
+    if !csrf_ok(&headers, &form._csrf) {
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
+    }
+    let username = auth.username;
+    if form.next.len() < 8 {
+        return render::error_page(StatusCode::BAD_REQUEST, "新密码至少 8 位");
+    }
+    if form.next != form.confirm {
+        return render::error_page(StatusCode::BAD_REQUEST, "两次输入的新密码不一致");
+    }
+    let user = match st.store.user(&username) {
+        Ok(Some(u)) => u,
+        _ => return render::error_page(StatusCode::NOT_FOUND, "账号不存在"),
+    };
+    let current = form.current.clone();
+    let hash = user.password_hash.clone();
+    let ok = tokio::task::spawn_blocking(move || security::verify_password(&hash, &current))
+        .await
+        .unwrap_or(false);
+    if !ok {
+        return render::error_page(StatusCode::BAD_REQUEST, "当前密码不正确");
+    }
+    let raw = form.next.clone();
+    match tokio::task::spawn_blocking(move || security::hash_password(&raw)).await {
+        Ok(Ok(new_hash)) => {
+            let updated = User { password_hash: new_hash, ..user };
+            if let Err(err) = st.store.save_user(&updated) {
+                tracing::error!("修改密码失败: {err:#}");
+                return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
+            }
+            // 改密后踢掉其它设备上的会话
+            st.sessions.destroy_user(&username, Some(&auth.token));
+        }
+        _ => {
+            tracing::error!("哈希密码失败");
+            return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
+        }
+    }
+    redirect_with("/admin/settings", "1")
+}
+
+/* ------------------------------ 上传 ------------------------------ */
+
+/// 流式接收上传，边写盘边校验，避免大文件把内存顶爆
+pub async fn upload(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    // 自定义头优先：跨域 HTML 表单无法伪造自定义头；表单字段作为兼容回退。
+    // 上传也是写操作，少了这一层就给了「管理员会话 + 外部表单」一条写入链。
+    let header_token = headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let mut verified = csrf_ok(&headers, header_token);
+    let mut saved: Vec<serde_json::Value> = Vec::new();
+    let mut fields = 0usize;
+
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        fields += 1;
+        // 一次请求最多带 16 个字段，防止用海量小字段拖慢解析
+        if fields > 16 {
+            return json_error(StatusCode::BAD_REQUEST, "一次最多上传 16 个文件");
+        }
+        let name = field.name().unwrap_or("").to_string();
+        if name == "_csrf" {
+            let token = field.text().await.unwrap_or_default();
+            if csrf_ok(&headers, &token) {
+                verified = true;
+            }
+            continue;
+        }
+        if name != "file" && name != "upload" {
+            continue;
+        }
+        // 必须在落盘之前确认令牌，否则一次伪造请求就能写入垃圾文件
+        if !verified {
+            return json_error(StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试");
+        }
+        let stamp = util::fmt_iso(util::now_secs()).replace('-', "");
+        let dir = st.cfg.data_dir.join("uploads").join(&stamp);
+        if tokio::fs::create_dir_all(&dir).await.is_err() {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "创建上传目录失败");
+        }
+        let tmp = dir.join(format!(".{}.part", security::random_hex(8)));
+        let mut file = match tokio::fs::File::create(&tmp).await {
+            Ok(f) => f,
+            Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "写入文件失败"),
+        };
+
+        let mut head: Vec<u8> = Vec::with_capacity(2048);
+        let mut total: u64 = 0;
+        let mut too_large = false;
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    total += chunk.len() as u64;
+                    if total > MAX_UPLOAD {
+                        too_large = true;
+                        break;
+                    }
+                    if head.len() < 2048 {
+                        let take = (2048 - head.len()).min(chunk.len());
+                        head.extend_from_slice(&chunk[..take]);
+                    }
+                    if file.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        let _ = file.flush().await;
+        drop(file);
+
+        if too_large {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return json_error(StatusCode::PAYLOAD_TOO_LARGE, "文件超过 512MB 上限");
+        }
+        if total == 0 {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            continue;
+        }
+
+        // 按文件头判断真实类型，不信任客户端给的扩展名
+        let Some((ext, mime)) = media::sniff(&head) else {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return json_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "无法识别的文件类型，支持图片、视频、音频、PDF 与 zip",
+            );
+        };
+        if !(mime.starts_with("image/")
+            || mime.starts_with("video/")
+            || mime.starts_with("audio/")
+            || mime == "application/pdf"
+            || mime == "application/zip")
+        {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "不支持的文件类型");
+        }
+
+        let file_name = format!("{}.{ext}", security::random_hex(8));
+        let dest = dir.join(&file_name);
+        if tokio::fs::rename(&tmp, &dest).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "保存文件失败");
+        }
+
+        let (width, height) = if mime.starts_with("image/") {
+            // 只读文件头（512KB 足够覆盖 PNG/GIF/WebP 头与 JPEG 的 SOF 段）
+            let probed = read_head(&dest, 512 * 1024)
+                .await
+                .as_deref()
+                .and_then(media::probe_image);
+            match probed {
+                Some((w, h)) if (1..=20000).contains(&w) && (1..=20000).contains(&h) => (w, h),
+                Some(_) => {
+                    let _ = tokio::fs::remove_file(&dest).await;
+                    return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "图片尺寸异常，已拒绝");
+                }
+                // 这几种格式不做尺寸解析，交给浏览器
+                None if matches!(ext, "svg" | "avif" | "heic") => (0, 0),
+                None => {
+                    let _ = tokio::fs::remove_file(&dest).await;
+                    return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "图片文件损坏或不完整");
+                }
+            }
+        } else {
+            (0, 0)
+        };
+
+        let rel = format!("{stamp}/{file_name}");
+        st.media.insert(media::MediaMeta {
+            path: rel.clone(),
+            size: total,
+            mime: mime.to_string(),
+            width,
+            height,
+            created: util::now_secs(),
+        });
+        saved.push(serde_json::json!({
+            "url": format!("/uploads/{rel}"),
+            "width": width,
+            "height": height,
+            "mime": mime,
+            "size": total,
+        }));
+    }
+
+    if !verified {
+        return json_error(StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试");
+    }
+    if saved.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "没有收到文件");
+    }
+    let body = serde_json::json!({ "files": saved, "url": saved[0]["url"] });
+    let mut res = Response::new(Body::from(body.to_string()));
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    res
+}
+
+/// 只读取文件前 limit 个字节，用于探测图片尺寸
+async fn read_head(path: &std::path::Path, limit: usize) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let mut buf = vec![0u8; limit];
+    let mut read = 0usize;
+    while read < limit {
+        match file.read(&mut buf[read..]).await {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(_) => break,
+        }
+    }
+    buf.truncate(read);
+    Some(buf)
+}
+
+fn json_error(status: StatusCode, message: &str) -> Response {
+    let body = serde_json::json!({ "error": message });
+    let mut res = Response::new(Body::from(body.to_string()));
+    *res.status_mut() = status;
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    res
+}
+
+/* ------------------------------ 媒体库 ------------------------------ */
+
+pub async fn media_page(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+) -> Response {
+    let user = auth.username;
+    let csrf = csrf_from(&headers);
+    let data = st.data.load_full();
+    let items = st.media.list();
+    let used: Vec<serde_json::Value> = items
+        .iter()
+        .map(|item| {
+            let needle = format!("/uploads/{}", item.path);
+            let refs = data
+                .posts
+                .iter()
+                .chain(data.pages.iter())
+                .chain(data.drafts.iter())
+                .filter(|p| p.content.contains(&needle))
+                .count();
+            serde_json::json!({
+                "path": item.path,
+                "url": item.url(),
+                "name": item.path.rsplit('/').next().unwrap_or(&item.path),
+                "mime": item.mime,
+                "size": util::human_size(item.size),
+                "date": util::fmt_datetime(item.created),
+                "width": item.width,
+                "height": item.height,
+                "kind": if item.is_video() { "video" } else if item.is_image() { "image" } else { "file" },
+                "refs": refs,
+            })
+        })
+        .collect();
+    let (count, bytes, images, image_bytes) = st.media.stats();
+
+    admin_page(
+        &st,
+        "admin/media.html",
+        context! {
+            site => &data.settings,
+            user => user,
+            csrf => csrf,
+            active => "media",
+            items => used,
+            stats => context! {
+                count => count,
+                size => util::human_size(bytes),
+                images => images,
+                image_size => util::human_size(image_bytes),
+            },
+        },
+    )
+}
+
+pub async fn media_delete(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<MediaDeleteForm>,
+) -> Response {
+    if !csrf_ok(&headers, &form._csrf) {
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
+    }
+    let Some(rel) = media::safe_rel_path(&form.path) else {
+        return render::error_page(StatusCode::BAD_REQUEST, "非法路径");
+    };
+    let full = st.cfg.data_dir.join("uploads").join(&rel);
+    if let Err(err) = tokio::fs::remove_file(&full).await {
+        tracing::warn!("删除文件失败 {rel}: {err}");
+    }
+    st.media.remove(&rel);
+    redirect_with("/admin/media", "1")
+}
+
+/* ------------------------------ 智能导入 ------------------------------ */
+
+pub async fn import_page(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+    Query(q): Query<ImportQuery>,
+) -> Response {
+    let data = st.data.load_full();
+    let warn_list: Vec<String> = q
+        .warn
+        .as_deref()
+        .map(|raw| {
+            raw.split('\n')
+                .filter(|s| !s.trim().is_empty())
+                .take(10)
+                .map(|s| s.trim().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    admin_page(
+        &st,
+        "admin/import.html",
+        context! {
+            site => &data.settings,
+            user => auth.username,
+            csrf => csrf_from(&headers),
+            active => "import",
+            ok => q.ok,
+            error => q.error,
+            detail => q.detail,
+            result => context! {
+                source => q.source.unwrap_or_default(),
+                added => q.added.unwrap_or(0),
+                updated => q.updated.unwrap_or(0),
+                skipped => q.skipped.unwrap_or(0),
+                media => q.media.unwrap_or(0),
+            },
+            warn_list => warn_list,
+            preview => Option::<serde_json::Value>::None,
+        },
+    )
+}
+
+/// 智能粘贴：识别格式 → 整理 Markdown → 回填标题/摘要/标签 → 给出可编辑预览
+pub async fn smart_preview(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+    Form(form): Form<SmartForm>,
+) -> Response {
+    if !csrf_ok(&headers, &form._csrf) {
+        tracing::warn!(target: "security", "智能导入 CSRF 校验失败");
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试");
+    }
+    if form.text.trim().is_empty() {
+        return render::error_page(StatusCode::BAD_REQUEST, "先粘贴一些内容再识别");
+    }
+    if form.text.len() > MAX_PASTE {
+        return render::error_page(StatusCode::PAYLOAD_TOO_LARGE, "粘贴内容超过 4MB");
+    }
+
+    let Ok((analysis, warnings)) = run_smart(&st, &form.text) else {
+        return render::error_page(
+            StatusCode::BAD_REQUEST,
+            "这段内容没能识别出来：格式过于异常，建议先在别处转成纯文本再粘贴",
+        );
+    };
+    let (rendered, _toc) = markdown::render(&analysis.markdown);
+    let rendered = media::enhance(&rendered, &st.media);
+    let data = st.data.load_full();
+    let preview = serde_json::json!({
+        "format": analysis.format,
+        "markdown": analysis.markdown,
+        "html": rendered,
+        "title": analysis.title,
+        "excerpt": analysis.excerpt,
+        "tags": analysis.tags.join(", "),
+        "lead": analysis.lead,
+        "chars": analysis.stats.chars,
+        "paragraphs": analysis.stats.paragraphs,
+        "headings": analysis.stats.headings,
+        "images": analysis.stats.images,
+        "lists": analysis.stats.lists,
+        "warnings": warnings,
+    });
+
+    admin_page(
+        &st,
+        "admin/import.html",
+        context! {
+            site => &data.settings,
+            user => auth.username,
+            csrf => csrf_from(&headers),
+            active => "import",
+            ok => Option::<String>::None,
+            error => Option::<String>::None,
+            detail => Option::<String>::None,
+            result => context! { source => "", added => 0, updated => 0, skipped => 0, media => 0 },
+            warn_list => Vec::<String>::new(),
+            preview => preview,
+        },
+    )
+}
+
+/// 编辑器里的「智能整理」：同样的识别流程，返回 JSON 供前端就地替换
+pub async fn smart_format(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<SmartForm>,
+) -> Response {
+    if !csrf_ok(&headers, &form._csrf) {
+        return json_error(StatusCode::FORBIDDEN, "表单校验失败");
+    }
+    if form.text.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "正文是空的");
+    }
+    if form.text.len() > MAX_PASTE {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "正文超过 4MB");
+    }
+    let Ok((analysis, warnings)) = run_smart(&st, &form.text) else {
+        return json_error(StatusCode::BAD_REQUEST, "格式过于异常，先转成纯文本再试");
+    };
+    let body = serde_json::json!({
+        "format": analysis.format,
+        "markdown": analysis.markdown,
+        "title": analysis.title,
+        "excerpt": analysis.excerpt,
+        "tags": analysis.tags.join(", "),
+        "lead": analysis.lead,
+        "chars": analysis.stats.chars,
+        "images": analysis.stats.images,
+        "warnings": warnings,
+    });
+    let mut res = Response::new(Body::from(body.to_string()));
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// 智能粘贴的公共流程：抽内联图片 → 落盘 → 识别 → 返回分析结果
+fn run_smart(st: &AppState, raw: &str) -> Result<(smart::Analysis, Vec<String>), ()> {
+    crate::safe::guarded("智能识别", || run_smart_inner(st, raw)).ok_or(())
+}
+
+fn run_smart_inner(st: &AppState, raw: &str) -> (smart::Analysis, Vec<String>) {
+    let (text, images, mut warnings) = smart::extract_inline_images(raw, 48 * 1024 * 1024);
+    let mut text = text;
+    if !images.is_empty() {
+        let files: Vec<importer::MediaFile> = images
+            .iter()
+            .enumerate()
+            .map(|(idx, img)| importer::MediaFile {
+                key: format!("inline-{idx}.{}", img.ext),
+                bytes: img.bytes.clone(),
+                mime: img.mime.to_string(),
+                ext: img.ext.to_string(),
+            })
+            .collect();
+        let uploads = st.cfg.data_dir.join("uploads");
+        let (map, more) = importer::persist_media(&files, &uploads, &st.media);
+        warnings.extend(more);
+        for (idx, img) in images.iter().enumerate() {
+            let key = format!("inline-{idx}.{}", img.ext);
+            let url = map.get(&key).cloned().unwrap_or_default();
+            text = text.replace(&format!("__OP_IMG_{idx}__"), &url);
+        }
+    }
+    text = text.replace("__OP_IMG_SKIPPED__", "");
+    let analysis = smart::analyze(&text);
+    warnings.extend(analysis.warnings.iter().cloned());
+    (analysis, warnings)
+}
+
+/* ------------------------------ 备份 ------------------------------ */
+
+pub async fn backup_page(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+    Query(q): Query<BackupQuery>,
+) -> Response {
+    let user = auth.username;
+    let csrf = csrf_from(&headers);
+    let data = st.data.load_full();
+    let (media_count, media_bytes, _, _) = st.media.stats();
+    let snapshots: Vec<serde_json::Value> = backup::list_snapshots(&st.cfg.data_dir)
+        .into_iter()
+        .map(|(name, size, created)| {
+            serde_json::json!({
+                "name": name,
+                "size": util::human_size(size),
+                "date": util::fmt_datetime(created),
+            })
+        })
+        .collect();
+    admin_page(
+        &st,
+        "admin/backup.html",
+        context! {
+            site => &data.settings,
+            user => user,
+            csrf => csrf,
+            active => "backup",
+            ok => q.ok,
+            error => q.error,
+            detail => q.detail,
+            snapshots => snapshots,
+            stats => context! {
+                posts => data.posts.len() + data.pages.len() + data.drafts.len(),
+                media_count => media_count,
+                media_size => util::human_size(media_bytes),
+                db_size => util::human_size(st.store.db_size()),
+            },
+        },
+    )
+}
+
+/// 立即生成一份本地快照
+pub async fn backup_snapshot(State(st): State<AppState>, headers: HeaderMap, Form(form): Form<CsrfForm>) -> Response {
+    if !csrf_ok(&headers, &form._csrf) {
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
+    }
+    let data = st.data.load_full();
+    match backup::write_snapshot(&st.cfg.data_dir, &data, &st.media.list()) {
+        Ok(name) => Redirect::to(&format!("/admin/backup?ok=1&detail={}", urlencode(&format!("已创建快照 {name}"))))
+            .into_response(),
+        Err(err) => {
+            tracing::error!("创建快照失败: {err:#}");
+            Redirect::to(&format!("/admin/backup?error={}", urlencode("创建快照失败，请查看日志"))).into_response()
+        }
+    }
+}
+
+pub async fn backup_download(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    let Some(name) = backup::safe_snapshot_name(&name) else {
+        return render::error_page(StatusCode::NOT_FOUND, "快照不存在");
+    };
+    let path = backup::snapshot_dir(&st.cfg.data_dir).join(&name);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => download(bytes, "application/json", &name),
+        Err(_) => render::error_page(StatusCode::NOT_FOUND, "快照不存在"),
+    }
+}
+
+pub async fn backup_json(State(st): State<AppState>) -> Response {
+    let data = st.data.load_full();
+    match backup::export_json(&data, &st.media.list()) {
+        Ok(bytes) => download(bytes, "application/json", "onpaper-backup.json"),
+        Err(err) => {
+            tracing::error!("导出 JSON 失败: {err:#}");
+            render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "导出失败")
+        }
+    }
+}
+
+pub async fn backup_zip(State(st): State<AppState>) -> Response {
+    let data = st.data.load_full();
+    match backup::export_zip(&data, &st.media.list()) {
+        Ok(bytes) => download(bytes, "application/zip", "onpaper-export.zip"),
+        Err(err) => {
+            tracing::error!("导出 ZIP 失败: {err:#}");
+            render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "导出失败")
+        }
+    }
+}
+
+fn download(bytes: Vec<u8>, mime: &'static str, filename: &str) -> Response {
+    let mut res = Response::new(Body::from(bytes));
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    res.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+    );
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+pub async fn backup_import(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    let mut file: Option<(String, Vec<u8>)> = None;
+    let mut replace = false;
+    let mut csrf = String::new();
+
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        match field.name().unwrap_or("") {
+            "_csrf" => csrf = field.text().await.unwrap_or_default(),
+            "mode" => {
+                let value = field.text().await.unwrap_or_default();
+                replace = value == "replace";
+            }
+            "file" => {
+                let name = field.file_name().unwrap_or("backup").to_string();
+                // 边读边卡上限：先 bytes() 读进内存再检查，等于把 512MB 直接塞进堆
+                let mut buf: Vec<u8> = Vec::new();
+                let mut overflow = false;
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if buf.len() + chunk.len() > MAX_IMPORT {
+                                overflow = true;
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(_) => return render::error_page(StatusCode::BAD_REQUEST, "读取上传文件失败"),
+                    }
+                }
+                if overflow {
+                    return render::error_page(StatusCode::PAYLOAD_TOO_LARGE, "备份文件超过 90MB");
+                }
+                file = Some((name, buf));
+            }
+            _ => {}
+        }
+    }
+
+    if !csrf_ok(&headers, &csrf) {
+        tracing::warn!(target: "security", "备份导入 CSRF 校验失败");
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
+    }
+    let Some((name, bytes)) = file else {
+        return render::error_page(StatusCode::BAD_REQUEST, "没有收到备份文件");
+    };
+    if bytes.len() > MAX_IMPORT {
+        return render::error_page(StatusCode::PAYLOAD_TOO_LARGE, "备份文件超过 90MB");
+    }
+    // 极小的 ZIP 不可能是合法备份（EOCD 至少 22 字节，目录项还要更多）
+    if bytes.starts_with(b"PK\x03\x04") && bytes.len() < 64 {
+        return render::error_page(StatusCode::BAD_REQUEST, "压缩包结构异常");
+    }
+
+    let mut bundle = match crate::safe::guarded("备份导入", || importer::import_bytes(&name, &bytes)) {
+        Some(Ok(v)) => v,
+        Some(Err(err)) => {
+            return Redirect::to(&format!(
+                "/admin/import?error={}",
+                urlencode(&format!("{err}"))
+            ))
+            .into_response()
+        }
+        None => {
+            return render::error_page(
+                StatusCode::BAD_REQUEST,
+                "备份包解析失败：结构与声明不符，请确认导出文件完整",
+            )
+        }
+    };
+
+    // 压缩包里的图片一起搬进来，并把正文里的相对路径改写掉
+    let uploads = st.cfg.data_dir.join("uploads");
+    let (media_map, media_warnings) = importer::persist_media(&bundle.media, &uploads, &st.media);
+    let media_saved = {
+        let mut seen: std::collections::HashSet<&String> = std::collections::HashSet::new();
+        for url in media_map.values() {
+            seen.insert(url);
+        }
+        seen.len()
+    };
+    importer::rewrite_media_links(&mut bundle.posts, &media_map);
+
+    let mut warnings = bundle.warnings;
+    warnings.extend(media_warnings);
+    let warning_count = warnings.len();
+    let source = bundle.source.clone();
+
+    // 覆盖导入前先留一份快照，手滑了还能回去
+    if replace {
+        let snapshot_data = st.data.load_full();
+        if let Err(err) = backup::write_snapshot(&st.cfg.data_dir, &snapshot_data, &st.media.list()) {
+            tracing::warn!("覆盖导入前的快照失败: {err:#}");
+        }
+    }
+
+    let data = st.data.load_full();
+    let imported = backup::Imported {
+        posts: bundle.posts,
+        settings: bundle.settings,
+    };
+    match backup::apply(&st.store, &data, imported, replace) {
+        Ok(outcome) => {
+            st.reload();
+            let mode = if replace { "覆盖" } else { "合并" };
+            let detail = format!(
+                "{source} · {mode}导入完成：新增 {} 篇，更新 {} 篇，跳过 {} 篇，媒体 {} 个{}",
+                outcome.added,
+                outcome.updated,
+                outcome.skipped,
+                media_saved,
+                if warning_count > 0 { format!("，{warning_count} 条提示") } else { String::new() }
+            );
+            let warn_text = warnings
+                .iter()
+                .take(8)
+                .map(|w| {
+                    let mut s: String = w.chars().take(140).collect();
+                    if w.chars().count() > 140 {
+                        s.push('…');
+                    }
+                    s
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut url = format!(
+                "/admin/import?ok=1&detail={}&source={}&added={}&updated={}&skipped={}&media={}",
+                urlencode(&detail),
+                urlencode(&source),
+                outcome.added,
+                outcome.updated,
+                outcome.skipped,
+                media_saved
+            );
+            if !warn_text.is_empty() {
+                url.push_str(&format!("&warn={}", urlencode(&warn_text)));
+            }
+            Redirect::to(&url).into_response()
+        }
+        Err(err) => {
+            tracing::error!("导入失败: {err:#}");
+            Redirect::to(&format!("/admin/import?error={}", urlencode("导入失败，请查看服务端日志"))).into_response()
+        }
+    }
+}
+
+fn urlencode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/* ------------------------------ 维护 ------------------------------ */
+
+pub async fn cache_clear(State(st): State<AppState>, headers: HeaderMap, Form(form): Form<PostForm>) -> Response {
+    if !csrf_ok(&headers, &form._csrf) {
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
+    }
+    st.reload();
+    Redirect::to("/admin?ok=1").into_response()
+}
