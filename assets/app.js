@@ -4,6 +4,33 @@
 
   var root = document.documentElement;
 
+  // 界面文案跟着页面语言走，脚本里不出现第二种语言的残留
+  var LANG = document.body && document.body.getAttribute('data-lang') === 'en' ? 'en' : 'zh';
+  var T = {
+    zh: {
+      themeLight: '切换到浅色模式',
+      themeDark: '切换到深色模式',
+      copy: '复制',
+      copyAria: '复制这段代码',
+      copied: '已复制',
+      copyFail: '复制失败',
+      viewImage: '查看大图',
+      close: '关闭',
+      toTop: '回到顶部'
+    },
+    en: {
+      themeLight: 'Switch to light mode',
+      themeDark: 'Switch to dark mode',
+      copy: 'Copy',
+      copyAria: 'Copy this code',
+      copied: 'Copied',
+      copyFail: 'Copy failed',
+      viewImage: 'View image',
+      close: 'Close',
+      toTop: 'Back to top'
+    }
+  }[LANG];
+
   /* ---------------- 站内预取：悬停 70ms 后再取，避免划过就下载 ---------------- */
   var connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
   var canPrefetch = !(connection && (connection.saveData || /(^|-)2g/.test(connection.effectiveType || '')));
@@ -55,7 +82,7 @@
   if (toggle) {
     var sync = function () {
       var dark = root.getAttribute('data-theme') === 'dark';
-      toggle.setAttribute('aria-label', dark ? '切换到浅色模式' : '切换到深色模式');
+      toggle.setAttribute('aria-label', dark ? T.themeLight : T.themeDark);
       toggle.setAttribute('aria-pressed', dark ? 'true' : 'false');
     };
     sync();
@@ -137,15 +164,15 @@
     var btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'code-copy';
-    btn.textContent = '复制';
-    btn.setAttribute('aria-label', '复制这段代码');
+    btn.textContent = T.copy;
+    btn.setAttribute('aria-label', T.copyAria);
     btn.addEventListener('click', function () {
       var text = code.innerText;
       var done = function () {
-        btn.textContent = '已复制';
+        btn.textContent = T.copied;
         btn.classList.add('is-done');
         setTimeout(function () {
-          btn.textContent = '复制';
+          btn.textContent = T.copy;
           btn.classList.remove('is-done');
         }, 1600);
       };
@@ -166,7 +193,7 @@
           document.execCommand('copy');
           done();
         } catch (e) {
-          btn.textContent = '复制失败';
+          btn.textContent = T.copyFail;
         }
         document.body.removeChild(ta);
       }
@@ -190,9 +217,9 @@
     box.className = 'lightbox';
     box.setAttribute('role', 'dialog');
     box.setAttribute('aria-modal', 'true');
-    box.setAttribute('aria-label', '查看大图');
+    box.setAttribute('aria-label', T.viewImage);
     box.innerHTML =
-      '<button type="button" class="lightbox-close" aria-label="关闭">✕</button><img alt="">';
+      '<button type="button" class="lightbox-close" aria-label="' + T.close + '">✕</button><img alt="">';
     document.body.appendChild(box);
 
     var big = box.querySelector('img');
@@ -227,7 +254,7 @@
   var toTop = document.createElement('button');
   toTop.type = 'button';
   toTop.className = 'to-top';
-  toTop.setAttribute('aria-label', '回到顶部');
+  toTop.setAttribute('aria-label', T.toTop);
   toTop.innerHTML =
     '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   document.body.appendChild(toTop);

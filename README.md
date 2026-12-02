@@ -29,8 +29,8 @@ Rust 1.100 · axum 0.8 · tokio · redb · minijinja · pulldown-cmark
 
 类似 Halo 的自托管博客：前台展示 + 后台写作，但不带插件市场、不带主题系统、不带工作流引擎。
 
-**前台**：首页分页、文章页（目录/上下篇/阅读进度）、标签页、归档、搜索、独立页面、RSS、Sitemap、robots.txt、404
-**后台**：登录（argon2id + 会话 Cookie）、仪表盘、文章增删改、草稿、独立页面、标签、图片上传、站点设置、改密码、**粘贴即排版**、**旧站一键迁移**（Hugo / Halo / Hexo / Jekyll / Ghost / WordPress / RSS）
+**前台**：首页分页、文章页（目录/上下篇/阅读进度）、标签页、归档、搜索、独立页面、RSS、Sitemap、robots.txt、404、中英双语切换
+**后台**：登录（argon2id + 会话 Cookie）、仪表盘、文章增删改、草稿、独立页面、标签、图片上传、站点设置、改密码、**粘贴即排版**、**旧站一键迁移**（Hugo / Halo / Hexo / Jekyll / Ghost / WordPress / RSS）、中英双语界面
 
 ## 二、性能是怎么做到的
 
@@ -68,6 +68,21 @@ Rust 1.100 · axum 0.8 · tokio · redb · minijinja · pulldown-cmark
 
 加上全站限速层之后用 `wrk -t2 -c200 -d12s` 复测：文章页 31,011 req/s、brotli 文章页 31,291 req/s、首页 29,080 req/s、CSS 22,067 req/s、`/healthz` 43,558 req/s，每请求 CPU 约 29–51 µs；清空缓存后首字节 0.47–0.67 ms。限速层每请求只多一次分片锁的计数，热路径开销可忽略。
 
+### 双语 + 安全头之后的复测（同机 A/B）
+
+上一版之后又做了三件事：限速热路径去掉每请求的全局锁、响应头改成启动时预构建的 `HeaderValue`、页面上多了双语和安全头。为了不拿「感觉更快了」糊弄自己，把改动前的提交单独编译了一份，两个二进制在同一台机器、同一份数据上交替压测：
+
+| 场景 | 改动前 | 改动后 | 结论 |
+| --- | --- | --- | --- |
+| 首页（identity，c=200） | 49,867 req/s，23.1 µs/req | 50,174 req/s，25.5 µs/req | 吞吐 +0.6%，落在噪声内 |
+| 文章页（identity，c=200） | 47,533 req/s，25.9 µs/req | 56,858 req/s，21.4 µs/req | 最好的一轮 +19.6%，重复测只有 +7～10% |
+| 首页（gzip） | 44,903 req/s，27.0 µs/req | 58,425 req/s，20.4 µs/req | 最好的一轮 +30%，重复测 +4～8% |
+| 素材 CSS | 52,124 req/s，23.5 µs/req | 53,379 req/s，22.7 µs/req | 持平 |
+
+**同一份二进制连测两轮，每请求 CPU 就从 24.9 µs 跳到 28.0 µs**——这台 2 vCPU 是共享的，邻居一忙整体±15%。所以诚实的结论是：**页路径的吞吐提升在 5–10% 量级，但被噪声盖住，不能宣称「快了一倍」**；真正确定的是限速路径不再有每请求的锁（旧实现所有请求抢同一个分片 `Mutex`，新实现是原子计数 + 线程本地 8 项缓存，同一 IP 的第二次请求起完全不进临界区），这在多 IP 高并发下才有体现，单机回环压测看不到。
+
+前端指标（4× CPU + 1.6 Mbps 节流）：**CLS 0**、LCP 2.6 s、单个长任务 54 ms、交互延迟最大 128 ms、DOM 节点 137。语言按钮只占一行、不参与重排，所以没有带来任何布局位移。
+
 ## 三、目录结构
 
 ```
@@ -80,6 +95,7 @@ src/
   admin.rs      后台路由与鉴权
   security.rs   密码哈希、会话、CSRF 双重提交
   guard.rs      全站限速、登录防爆破、Argon2 并发闸门、安全日志
+  i18n.rs       中英文案表、语言判定、后台任务的语言上下文
   sanitize.rs   HTML 白名单过滤（含实体解码，防协议绕过）
   archive.rs    自写 ZIP 读写（单条目/总量/条目数三重上限）
   backup.rs     JSON 全量备份与 Markdown ZIP 导入导出
@@ -219,7 +235,27 @@ location / {
 
 > 站点用 HTTPS 时把 `ONPAPER_BASE_URL` 设为 `https://你的域名`，会话 Cookie 会自动加上 `Secure`。
 
-## 七、智能识别与一键迁移
+## 七、双语（默认中文，可手动切换）
+
+前台和后台都做了中英双语，**默认中文**，访客自己决定要不要换。
+
+**访客怎么切**：右上角导航里的 `EN` / `中文` 胶囊按钮，点一下换语言，位置不变、页面不刷新到别的地址，Cookie 记一年。
+
+**后台怎么设默认语言**：`/admin/settings` → 语言 → 中文 / English。这只影响「第一次来、还没选过」的访客；已经手动选过的人仍然按自己的选择走。
+
+语言判定顺序：`op_lang` Cookie → `Accept-Language` → 站点设置里的默认语言。
+
+实现上有三个决定值得说：
+
+| 决定 | 原因 |
+| --- | --- |
+| 两个 `minijinja::Environment`，模板里只写 `t('nav.posts')` | 语言在编译模板时绑定，渲染时不做任何查表或字符串拼接，模板文件也只有一份 |
+| 缓存键按语言分片（`index` / `index:en`） | 中英文各存一份预压缩好的字节，切换语言仍然是缓存命中 |
+| 后台用 `tokio::task_local!` 传语言 | 12 个 handler 不用各自加参数，登录页这种未鉴权页面也能正确显示语言 |
+
+`src/i18n.rs` 里是一张 282 条的对照表，`cargo test` 会断言「每个 key 中英文都非空」，漏翻会直接失败。
+
+## 八、智能识别与一键迁移
 
 后台 `/admin/import` 有两个入口，都走同一套识别引擎（`smart.rs`）：
 
@@ -271,7 +307,7 @@ ZIP 里的图片按真实文件头校验类型（不信扩展名），写入 `up
 
 手段都不玄：`scrollbar-gutter: stable` 让滚动条出现时不再挤动版心；首屏以下的卡片用 `content-visibility: auto` + `contain-intrinsic-size` 预留准确高度；标题 `text-wrap: balance`、正文 `text-wrap: pretty`；图片容器先给底色，避免解码后闪一下;悬停预取用 70 ms 防抖 + `rel=prefetch`，`saveData` 或 2G 网络下自动关闭;预览请求带 `AbortController`，旧请求返回也不会覆盖新内容;灯箱改成事件委托，不再给每张图绑监听。按钮的悬停增亮从 `filter: brightness()` 换成一层 `opacity` 叠层——前者每次悬停都要重新栅格化。
 
-## 八、安全加固
+## 九、安全加固
 
 | 攻击面 | 防御 |
 | --- | --- |
@@ -279,6 +315,11 @@ ZIP 里的图片按真实文件头校验类型（不信扩展名），写入 `up
 | 内存放大 | Argon2 校验并发闸门（最多 2 个，约 38MB 峰值）；上传 512MB、导入 64MB、正文 4MB、搜索词 64 字，全部在流式读取时卡上限 |
 | 解压炸弹 | ZIP 单条目 64MB、整包 256MB、最多 4096 个条目；deflate 用 `take()` 限流，不信任目录里声明的长度 |
 | XSS | 自写 HTML 白名单，先还原 HTML 实体再判协议，拒绝 `javascript:` / `data:text/html` / `data:image/svg+xml`；SVG 上传后强制附件下载并加 `sandbox` CSP |
+| 反向标签劫持 | `target="_blank"` 时由服务端重写 `rel`：用户自己写的 `rel="opener"` 会被剔掉，`noopener noreferrer` 只出现一次（重复 `rel` 浏览器只认第一个，等于把防护顶掉）；`_BLANK` 这种大小写变体同样识别 |
+| URL 走私 | `srcset` 按候逐个校验协议（整串只看开头会被第二个候选绕过）；`formaction` / `srcdoc` / `dynsrc` / `lowsrc` / `ping` 这类「换个标签就变成脚本或外链」的属性统一进黑名单 |
+| 开放重定向 | 语言切换只接受站内路径，`//host`、`/\host`、`\host`、带 CR/LF 的 Referer 全部回首页 |
+| 响应头 | CSP 不含 `unsafe-inline`（内联样式已全部换成 class）；`frame-src 'none'`、`base-uri 'none'`、`object-src 'none'`；文档加 `Cross-Origin-Resource-Policy: same-origin`，媒体文件不加（否则 RSS 阅读器与外站引用会挂） |
+| 缓存投毒 | 页面按语言分区，HTML 响应带 `Vary: Accept-Encoding, Cookie`，共享缓存不会把中文页喂给英文用户 |
 | CSRF | 所有写操作（含预览、上传、退出）都校验双重提交令牌；上传额外接受自定义头 `X-CSRF-Token` |
 | CC / 扫目录 | 分片计数全站限速，IPv6 按 /64 聚合；静态资源单独一档，被拦请求在最外层直接返回，不进渲染逻辑 |
 | 会话 | 令牌固定 64 位十六进制，格式非法直接拒；`HttpOnly` 会话 Cookie，改密码后踢掉该账号其它会话 |
@@ -301,12 +342,12 @@ IMPORT_HOST=你的域名 IMPORT_PASS=后台密码 python tools/test_import.py
 # 前端指标：CLS / LCP / 长任务 / 交互延迟（--mobile --throttle 走 4× CPU + 1.6 Mbps）
 python tools/perf.py --path=/ --mobile --throttle
 
-cargo test --release                            # 34 个单元测试（XSS / ZIP / 备份 / 识别 / 压缩协商）
+cargo test --release                            # 41 个单元测试（XSS / 跳转 / ZIP / 备份 / 识别 / 压缩协商 / 双语词表）
 ```
 
 > 爆破与限速测试会消耗来源 IP 的计数额度，跑完重启一次服务即可清空内存中的计数。
 
-## 九、几个设计取舍
+## 十、几个设计取舍
 
 - **不用 SQLite**：目标机可能没有 C 编译器；redb 纯 Rust，`cargo build` 无需任何系统依赖。代价是没有 SQL，查询逻辑写在 Rust 里（对博客足够）。
 - **不用 ORM/连接池**：读全在内存，写只有后台操作，连接池是多余的一层。
@@ -314,7 +355,7 @@ cargo test --release                            # 34 个单元测试（XSS / ZIP
 - **页面缓存用全量清空**：文章数在千级时清空成本可忽略，换来绝对的一致性。
 - **没有评论**：需要评论时再加，但不想为了它把攻击面和数据库写入量放大十倍。
 
-## 十、已知限制
+## 十一、已知限制
 
 - 单机单进程（没有多副本同步），适合个人博客与中小团队站点
 - Markdown 不支持数学公式与嵌套列表（pulldown-cmark 的常见子集）

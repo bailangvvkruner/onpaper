@@ -1,18 +1,18 @@
 {% extends "admin/layout.html" %}
 
-{% block title %}{% if is_new %}写新文章{% else %}编辑文章{% endif %}{% endblock %}
-{% block heading %}{% if is_new %}写新文章{% else %}编辑文章{% endif %}{% endblock %}
+{% block title %}{% if is_new %}{{ t('admin.edit_new') }}{% else %}{{ t('admin.edit_edit') }}{% endif %}{% endblock %}
+{% block heading %}{% if is_new %}{{ t('admin.edit_new') }}{% else %}{{ t('admin.edit_edit') }}{% endif %}{% endblock %}
 
 {% block actions %}
 {% if not is_new and post.status == "published" %}
-<a class="btn btn-ghost" href="{% if post.kind == 'page' %}/p/{% else %}/post/{% endif %}{{ post.slug }}" target="_blank" rel="noopener">预览 ↗</a>
+<a class="btn btn-ghost" href="{% if post.kind == 'page' %}/p/{% else %}/post/{% endif %}{{ post.slug }}" target="_blank" rel="noopener">{{ t('admin.preview') }}</a>
 {% endif %}
-<button class="btn" type="submit" form="post-form">保存</button>
+<button class="btn" type="submit" form="post-form">{{ t('admin.save') }}</button>
 {% endblock %}
 
 {% block content %}
 {% if message %}<p class="notice">{{ message }}</p>{% endif %}
-{% if ok %}<p class="notice ok">已保存</p>{% endif %}
+{% if ok %}<p class="notice ok">{{ t('admin.saved') }}</p>{% endif %}
 
 <form id="post-form" method="post" action="/admin/posts/save" class="editor-form">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
@@ -20,23 +20,23 @@
 
   <div class="editor-grid">
     <div class="editor-main">
-      <input class="title-input" type="text" name="title" value="{{ post.title }}" placeholder="文章标题" required>
-      <input class="slug-input" type="text" name="slug" value="{{ post.slug }}" placeholder="slug（留空则按标题自动生成）">
+      <input class="title-input" type="text" name="title" value="{{ post.title }}" placeholder="{{ t('admin.title_ph') }}" required>
+      <input class="slug-input" type="text" name="slug" value="{{ post.slug }}" placeholder="{{ t('admin.slug_ph') }}">
 
       <div class="editor-toolbar" data-target="content">
         <button type="button" data-md="h2">H2</button>
         <button type="button" data-md="h3">H3</button>
         <button type="button" data-md="bold"><b>B</b></button>
         <button type="button" data-md="italic"><i>I</i></button>
-        <button type="button" data-md="link">链接</button>
-        <button type="button" data-md="quote">引用</button>
-        <button type="button" data-md="code">代码</button>
-        <button type="button" data-md="list">列表</button>
-        <button type="button" data-md="hr">分割线</button>
-        <button type="button" data-preview-toggle aria-pressed="false">预览</button>
-        <button type="button" data-smart title="把粘贴进来的富文本整理成干净的 Markdown">智能整理</button>
+        <button type="button" data-md="link">{{ t('admin.md.link') }}</button>
+        <button type="button" data-md="quote">{{ t('admin.md.quote') }}</button>
+        <button type="button" data-md="code">{{ t('admin.md.code') }}</button>
+        <button type="button" data-md="list">{{ t('admin.md.list') }}</button>
+        <button type="button" data-md="hr">{{ t('admin.md.hr') }}</button>
+        <button type="button" data-preview-toggle aria-pressed="false">{{ t('admin.md.preview') }}</button>
+        <button type="button" data-smart title="{{ t('admin.md.smart_title') }}">{{ t('admin.md.smart') }}</button>
         <label class="upload-trigger">
-          图片 / 视频
+          {{ t('admin.md.upload') }}
           <input type="file" accept="image/*,video/*,audio/*,.pdf,.zip" multiple hidden data-upload>
         </label>
         <span class="editor-hint" data-count></span>
@@ -44,7 +44,7 @@
       </div>
 
       <div class="editor-split is-single">
-        <textarea class="content-input" id="content" name="content" placeholder="用 Markdown 写正文…&#10;&#10;图片和视频可以直接拖进来。" spellcheck="false">{{ post.content }}</textarea>
+        <textarea class="content-input" id="content" name="content" placeholder="{{ t('admin.content_ph') }}&#10;&#10;{{ t('admin.content_ph2') }}" spellcheck="false">{{ post.content }}</textarea>
         <div class="editor-preview" aria-live="polite"></div>
       </div>
     </div>
@@ -52,41 +52,47 @@
     <aside class="editor-side">
       <div class="side-block">
         <label class="field">
-          <span>状态</span>
+          <span>{{ t('admin.field.status') }}</span>
           <select name="status">
-            <option value="published"{% if post.status == "published" %} selected{% endif %}>已发布</option>
-            <option value="draft"{% if post.status == "draft" %} selected{% endif %}>草稿</option>
+            <option value="published"{% if post.status == "published" %} selected{% endif %}>{{ t('admin.status.published') }}</option>
+            <option value="draft"{% if post.status == "draft" %} selected{% endif %}>{{ t('admin.status.draft') }}</option>
           </select>
         </label>
         <label class="field">
-          <span>类型</span>
+          <span>{{ t('admin.field.kind') }}</span>
           <select name="kind">
-            <option value="post"{% if post.kind == "post" %} selected{% endif %}>文章</option>
-            <option value="page"{% if post.kind == "page" %} selected{% endif %}>独立页面</option>
+            <option value="post"{% if post.kind == "post" %} selected{% endif %}>{{ t('admin.kind.post') }}</option>
+            <option value="page"{% if post.kind == "page" %} selected{% endif %}>{{ t('admin.kind.page') }}</option>
           </select>
         </label>
       </div>
 
       <div class="side-block">
         <label class="field">
-          <span>标签（逗号分隔）</span>
-          <input type="text" name="tags" value="{{ post.tags }}" placeholder="工程, 随笔">
+          <span>{{ t('admin.field.tags') }}</span>
+          <input type="text" name="tags" value="{{ post.tags }}" placeholder="{{ t('admin.field.tags_ph') }}">
         </label>
         <label class="field">
-          <span>摘要</span>
-          <textarea name="excerpt" rows="3" placeholder="留空则自动从正文截取">{{ post.excerpt }}</textarea>
+          <span>{{ t('admin.field.excerpt') }}</span>
+          <textarea name="excerpt" rows="3" placeholder="{{ t('admin.field.excerpt_ph') }}">{{ post.excerpt }}</textarea>
         </label>
         <label class="field">
-          <span>首屏引言</span>
-          <input type="text" name="lead" value="{{ post.lead }}" placeholder="可选，一句点题的话">
+          <span>{{ t('admin.field.lead') }}</span>
+          <input type="text" name="lead" value="{{ post.lead }}" placeholder="{{ t('admin.field.lead_ph') }}">
         </label>
       </div>
 
       <div class="side-block">
         <p class="side-hint">
+          {% if lang == 'en' %}
+          <kbd>⌘/Ctrl</kbd> + <kbd>S</kbd> to save · drag images and videos straight into the body<br>
+          Paste from Word, a web page or a WeChat article — it becomes Markdown automatically.<br>
+          “Smart format” re-typesets the whole draft.
+          {% else %}
           <kbd>⌘/Ctrl</kbd> + <kbd>S</kbd> 保存 · 图片和视频可直接拖进正文<br>
           从公众号 / Word / 网页复制的内容可以直接粘贴，会自动转成 Markdown；<br>
           也可以点工具栏的「智能整理」重新排版整篇。
+          {% endif %}
         </p>
       </div>
     </aside>
@@ -94,9 +100,9 @@
 </form>
 
 {% if not is_new %}
-<form method="post" action="/admin/posts/{{ post.id }}/delete" class="danger-zone" data-confirm="确定删除这篇文章？此操作不可恢复。">
+<form method="post" action="/admin/posts/{{ post.id }}/delete" class="danger-zone" data-confirm="{{ t('admin.delete_post_pre') }}{{ t('admin.delete_post_post') }}">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
-  <button class="link-btn danger" type="submit">删除这篇文章</button>
+  <button class="link-btn danger" type="submit">{{ t('admin.delete_this_post') }}</button>
 </form>
 {% endif %}
 {% endblock %}

@@ -1,18 +1,18 @@
 {% extends "base.html" %}
 
-{% block title %}归档 · {{ site.title }}{% endblock %}
-{% block description %}按时间倒序浏览全部文章{% endblock %}
+{% block title %}{{ t('archive.title') }} · {{ site.title }}{% endblock %}
+{% block description %}{{ t('archive.desc') }}{% endblock %}
 
 {% block content %}
 <section class="shell page-head">
-  <h1 class="page-title">归档</h1>
-  <p class="page-desc">按时间倒序，共 {{ total }} 篇。</p>
+  <h1 class="page-title">{{ t('archive.title') }}</h1>
+  <p class="page-desc">{{ t('archive.count_line') }} {{ total }}{{ t('archive.count_tail') }}</p>
 </section>
 
 <section class="shell archive">
   {% for year in years %}
   <section class="archive-year">
-    <h2 class="year-title">{{ year.year }}<span class="year-count">{{ year.count }} 篇</span></h2>
+    <h2 class="year-title">{{ year.year }}<span class="year-count">{{ year.count }}{{ t('unit.posts') }}</span></h2>
     <ul class="archive-list">
       {% for post in year.posts %}
       <li class="archive-item">
@@ -24,6 +24,6 @@
     </ul>
   </section>
   {% endfor %}
-  {% if not years %}<p class="empty-state">还没有文章。</p>{% endif %}
+  {% if not years %}<p class="empty-state">{{ t('archive.empty') }}</p>{% endif %}
 </section>
 {% endblock %}

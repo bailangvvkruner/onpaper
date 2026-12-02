@@ -1,24 +1,24 @@
 {% extends "admin/layout.html" %}
 
-{% block title %}文章{% endblock %}
-{% block heading %}文章{% endblock %}
+{% block title %}{{ t('admin.posts.title') }}{% endblock %}
+{% block heading %}{{ t('admin.posts.title') }}{% endblock %}
 
 {% block actions %}
-<a class="btn" href="/admin/posts/new">写新文章</a>
+<a class="btn" href="/admin/posts/new">{{ t('admin.new_post') }}</a>
 {% endblock %}
 
 {% block content %}
 <nav class="tabs">
-  <a href="/admin/posts"{% if filter == "" %} class="is-active"{% endif %}>已发布 {{ counts.published }}</a>
-  <a href="/admin/posts?status=draft"{% if filter == "draft" %} class="is-active"{% endif %}>草稿 {{ counts.drafts }}</a>
-  <a href="/admin/posts?status=page"{% if filter == "page" %} class="is-active"{% endif %}>页面 {{ counts.pages }}</a>
+  <a href="/admin/posts"{% if filter == "" %} class="is-active"{% endif %}>{{ t('admin.filter.published') }} {{ counts.published }}</a>
+  <a href="/admin/posts?status=draft"{% if filter == "draft" %} class="is-active"{% endif %}>{{ t('admin.filter.drafts') }} {{ counts.drafts }}</a>
+  <a href="/admin/posts?status=page"{% if filter == "page" %} class="is-active"{% endif %}>{{ t('admin.filter.pages') }} {{ counts.pages }}</a>
 </nav>
 
 {% if rows %}
 <div class="table-wrap">
   <table class="admin-table">
     <thead>
-      <tr><th>标题</th><th>状态</th><th>时间</th><th>标签</th><th class="col-actions">操作</th></tr>
+      <tr><th>{{ t('admin.col.title') }}</th><th>{{ t('admin.col.status') }}</th><th>{{ t('admin.col.time') }}</th><th>{{ t('admin.col.tags') }}</th><th class="col-actions">{{ t('admin.col.actions') }}</th></tr>
     </thead>
     <tbody>
       {% for row in rows %}
@@ -27,14 +27,14 @@
           <a class="row-title" href="/admin/posts/{{ row.id }}/edit">{{ row.title }}</a>
           <span class="row-slug">/{{ row.slug }}</span>
         </td>
-        <td><span class="pill pill-{{ row.status }}">{% if row.status == "published" %}已发布{% else %}草稿{% endif %}</span></td>
+        <td><span class="pill pill-{{ row.status }}">{% if row.status == "published" %}{{ t('admin.status.published') }}{% else %}{{ t('admin.status.draft') }}{% endif %}</span></td>
         <td class="nowrap">{{ row.date }}</td>
         <td class="nowrap muted">{{ row.tag_text }}</td>
         <td class="col-actions">
-          <a class="link-btn" href="/admin/posts/{{ row.id }}/edit">编辑</a>
-          <form method="post" action="/admin/posts/{{ row.id }}/delete" class="inline-form" data-confirm="确定删除《{{ row.title }}》？此操作不可恢复。">
+          <a class="link-btn" href="/admin/posts/{{ row.id }}/edit">{{ t('admin.edit') }}</a>
+          <form method="post" action="/admin/posts/{{ row.id }}/delete" class="inline-form" data-confirm="{{ t('admin.confirm_delete_pre') }}{{ row.title }}{{ t('admin.confirm_delete_post') }}">
             <input type="hidden" name="_csrf" value="{{ csrf }}">
-            <button class="link-btn danger" type="submit">删除</button>
+            <button class="link-btn danger" type="submit">{{ t('admin.delete') }}</button>
           </form>
         </td>
       </tr>
@@ -43,6 +43,6 @@
   </table>
 </div>
 {% else %}
-<p class="empty-state">这里还没有内容。</p>
+<p class="empty-state">{{ t('admin.empty_content') }}</p>
 {% endif %}
 {% endblock %}

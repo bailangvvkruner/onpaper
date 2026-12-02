@@ -1,44 +1,52 @@
 {% extends "admin/layout.html" %}
 
-{% block title %}设置{% endblock %}
-{% block heading %}设置{% endblock %}
+{% block title %}{{ t('admin.settings.title') }}{% endblock %}
+{% block heading %}{{ t('admin.settings.title') }}{% endblock %}
 
 {% block content %}
-{% if ok %}<p class="notice ok">已保存</p>{% endif %}
+{% if ok %}<p class="notice ok">{{ t('admin.saved') }}</p>{% endif %}
 
 <div class="panel-grid settings-grid">
   <section class="panel">
-    <h2 class="panel-title">站点信息</h2>
+    <h2 class="panel-title">{{ t('admin.settings.site') }}</h2>
     <form method="post" action="/admin/settings/save" class="stack-form">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <label class="field"><span>站点标题</span><input type="text" name="title" value="{{ site.title }}" required></label>
-      <label class="field"><span>副标题</span><input type="text" name="tagline" value="{{ site.tagline }}"></label>
-      <label class="field"><span>站点描述</span><textarea name="description" rows="2">{{ site.description }}</textarea></label>
-      <label class="field"><span>作者</span><input type="text" name="author" value="{{ site.author }}"></label>
-      <label class="field"><span>页脚文字</span><input type="text" name="footer" value="{{ site.footer }}"></label>
-      <label class="field"><span>站点地址（含协议，用于 RSS 与 Sitemap）</span><input type="text" name="base_url" value="{{ site.base_url }}" placeholder="https://example.com"></label>
-      <label class="field"><span>每页文章数</span><input type="number" name="per_page" value="{{ site.per_page }}" min="1" max="50"></label>
-      <label class="field"><span>首页眉标</span><input type="text" name="hero_kicker" value="{{ site.hero_kicker }}"></label>
-      <label class="field"><span>首页大标题</span><input type="text" name="hero_title" value="{{ site.hero_title }}"></label>
-      <button class="btn" type="submit">保存设置</button>
+      <label class="field"><span>{{ t('admin.field.site_title') }}</span><input type="text" name="title" value="{{ site.title }}" required></label>
+      <label class="field"><span>{{ t('admin.field.tagline') }}</span><input type="text" name="tagline" value="{{ site.tagline }}"></label>
+      <label class="field"><span>{{ t('admin.field.description') }}</span><textarea name="description" rows="2">{{ site.description }}</textarea></label>
+      <label class="field"><span>{{ t('admin.field.author') }}</span><input type="text" name="author" value="{{ site.author }}"></label>
+      <label class="field"><span>{{ t('admin.field.footer') }}</span><input type="text" name="footer" value="{{ site.footer }}"></label>
+      <label class="field"><span>{{ t('admin.field.base_url') }}</span><input type="text" name="base_url" value="{{ site.base_url }}" placeholder="https://example.com"></label>
+      <label class="field"><span>{{ t('admin.field.per_page') }}</span><input type="number" name="per_page" value="{{ site.per_page }}" min="1" max="50"></label>
+      <label class="field"><span>{{ t('admin.field.hero_kicker') }}</span><input type="text" name="hero_kicker" value="{{ site.hero_kicker }}"></label>
+      <label class="field"><span>{{ t('admin.field.hero_title') }}</span><input type="text" name="hero_title" value="{{ site.hero_title }}"></label>
+      <label class="field">
+        <span>{{ t('admin.field.language') }}</span>
+        <select name="language">
+          <option value="zh-CN"{% if site.language == "zh-CN" %} selected{% endif %}>{{ t('admin.language.zh') }}</option>
+          <option value="en"{% if site.language == "en" %} selected{% endif %}>{{ t('admin.language.en') }}</option>
+        </select>
+        <small class="field-hint">{{ t('admin.field.language_hint') }}</small>
+      </label>
+      <button class="btn" type="submit">{{ t('admin.save_settings') }}</button>
     </form>
   </section>
 
   <section class="panel">
-    <h2 class="panel-title">账号安全</h2>
+    <h2 class="panel-title">{{ t('admin.settings.account') }}</h2>
     <form method="post" action="/admin/password" class="stack-form">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <label class="field"><span>当前密码</span><input type="password" name="current" autocomplete="current-password" required></label>
-      <label class="field"><span>新密码（至少 8 位）</span><input type="password" name="next" autocomplete="new-password" minlength="8" required></label>
-      <label class="field"><span>确认新密码</span><input type="password" name="confirm" autocomplete="new-password" minlength="8" required></label>
-      <button class="btn" type="submit">修改密码</button>
+      <label class="field"><span>{{ t('admin.field.current_pass') }}</span><input type="password" name="current" autocomplete="current-password" required></label>
+      <label class="field"><span>{{ t('admin.field.new_pass') }}</span><input type="password" name="next" autocomplete="new-password" minlength="8" required></label>
+      <label class="field"><span>{{ t('admin.field.confirm_pass') }}</span><input type="password" name="confirm" autocomplete="new-password" minlength="8" required></label>
+      <button class="btn" type="submit">{{ t('admin.change_pass') }}</button>
     </form>
 
-    <h2 class="panel-title panel-title-spaced">运行信息</h2>
+    <h2 class="panel-title panel-title-spaced">{{ t('admin.runtime') }}</h2>
     <dl class="kv">
-      <div class="kv-row"><dt>当前账号</dt><dd>{{ user }}</dd></div>
-      <div class="kv-row"><dt>引擎</dt><dd>OnPaper · axum + tokio + redb</dd></div>
-      <div class="kv-row"><dt>缓存策略</dt><dd>渲染结果 + brotli/gzip 预压缩，ETag 协商</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.current_user') }}</dt><dd>{{ user }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.engine') }}</dt><dd>OnPaper · axum + tokio + redb</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.cache_policy') }}</dt><dd>{{ t('admin.cache_policy_value') }}</dd></div>
     </dl>
   </section>
 </div>

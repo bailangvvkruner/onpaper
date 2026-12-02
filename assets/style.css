@@ -308,6 +308,7 @@ button {
 
 .site-nav > a {
   padding: 7px 13px;
+  white-space: nowrap;
   border-radius: var(--radius-pill);
   color: var(--ink-2);
   font-size: 0.875rem;
@@ -658,10 +659,18 @@ button {
   backdrop-filter: blur(12px) saturate(150%);
   -webkit-backdrop-filter: blur(12px) saturate(150%);
   color: var(--ink-2);
-  font-size: var(--tag-size, 0.9rem);
+  font-size: 0.9rem;
   transition: transform 0.22s var(--ease), color 0.22s, border-color 0.22s,
     background 0.22s;
 }
+
+/* 字号分档取代行内 style，配合 CSP style-src 'self' */
+.tag-chip.tag-s1 { font-size: 0.875rem; }
+.tag-chip.tag-s2 { font-size: 1rem; }
+.tag-chip.tag-s3 { font-size: 1.125rem; }
+.tag-chip.tag-s4 { font-size: 1.25rem; }
+.tag-chip.tag-s5 { font-size: 1.375rem; }
+.tag-chip.tag-s6 { font-size: 1.5rem; }
 
 .tag-chip:hover {
   transform: translateY(-2px);
@@ -2091,4 +2100,147 @@ li,
 html.is-locked,
 html.is-locked body {
   overflow: hidden;
+}
+
+/* ============================================================
+   玻璃拟态精修
+   只增加合成层与描边，不改尺寸，CLS 保持 0
+   ============================================================ */
+
+/* 语言切换：和主题按钮同一套胶囊语言，略宽一点放得下两个字母 */
+.site-nav > a.lang-toggle {
+  display: inline-grid;
+  place-items: center;
+  min-width: 36px;
+  height: 34px;
+  margin-left: 4px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--glass-border);
+  background: rgba(255, 255, 255, 0.42);
+  color: var(--ink-2);
+  font-size: 0.71rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-decoration: none;
+  transition: transform 0.25s var(--ease), background 0.2s, color 0.2s, box-shadow 0.25s;
+}
+
+.site-nav > a.lang-toggle:hover {
+  transform: translateY(-1px);
+  color: var(--accent-ink);
+  background: rgba(255, 255, 255, 0.72);
+  box-shadow: 0 8px 18px -12px rgba(48, 38, 26, 0.55), var(--glass-sheen);
+}
+
+[data-theme="dark"] .site-nav > a.lang-toggle {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+[data-theme="dark"] .site-nav > a.lang-toggle:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+/* 玻璃面上掠过的一道柔光：纯 transform，合成层完成，不触发布局与重绘 */
+.post-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(
+    115deg,
+    transparent 34%,
+    rgba(255, 255, 255, 0.5) 48%,
+    transparent 62%
+  );
+  opacity: 0;
+  transform: translateX(-26%);
+  transition: opacity 0.45s var(--ease), transform 0.9s var(--ease);
+  pointer-events: none;
+}
+
+@media (hover: hover) {
+  .post-card:hover::after {
+    opacity: 0.55;
+    transform: translateX(26%);
+  }
+}
+
+[data-theme="dark"] .post-card::after {
+  background: linear-gradient(
+    115deg,
+    transparent 34%,
+    rgba(255, 255, 255, 0.14) 48%,
+    transparent 62%
+  );
+}
+
+/* 首屏标题的暖金属渐变，暗色下自动用同一组变量 */
+.hero-title {
+  background-image: linear-gradient(
+    118deg,
+    var(--ink) 12%,
+    color-mix(in srgb, var(--ink) 76%, var(--accent-2)) 46%,
+    var(--accent-ink) 68%,
+    var(--ink) 96%
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* 强制对比度模式与打印时退回实色，可读性优先 */
+@media (forced-colors: active), print {
+  .hero-title {
+    background-image: none;
+    color: CanvasText;
+    -webkit-text-fill-color: currentColor;
+  }
+}
+
+@media (max-width: 600px) {
+  .site-nav > a.lang-toggle {
+    min-width: 28px;
+    height: 28px;
+    margin-left: 0;
+    padding: 0 7px;
+    font-size: 0.65rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .post-card::after {
+    transition: none;
+    transform: none;
+  }
+
+  .post-card:hover::after {
+    opacity: 0;
+  }
+}
+
+/* 320px 级别的窄屏：导航再收 2px/项，保证胶囊按钮不越出玻璃条 */
+@media (max-width: 380px) {
+  .site-nav > a {
+    padding: 6px 5px;
+  }
+
+  .site-nav > a.is-active {
+    /* 横向多留 2px，避免高亮胶囊在窄屏被压成正圆 */
+    padding: 5px 7px;
+  }
+
+  .site-nav > a.lang-toggle {
+    min-width: 26px;
+    padding: 0 6px;
+  }
+
+  .theme-toggle {
+    width: 28px;
+    height: 28px;
+  }
+
+  .brand {
+    font-size: 0.9rem;
+  }
 }

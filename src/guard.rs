@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -76,18 +76,33 @@ pub fn bucket_of(ip: IpAddr) -> u64 {
 
 const SHARDS: usize = 32;
 
+/// 每个来源一个计数器：热路径只做原子加法，不抢锁。
 struct Bucket {
-    hits: u32,
-    reset: Instant,
+    hits: AtomicU32,
+    reset_ms: AtomicU64,
+}
+
+/// 进程启动后的毫秒数。`Instant` 单调，不受系统时间调整影响。
+#[inline]
+fn mono_ms() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+thread_local! {
+    /// 最近的来源键 → 计数器。同一个 IP 的连续请求不必再走分片锁。
+    static RECENT: std::cell::RefCell<Vec<(u64, Arc<Bucket>)>> =
+        std::cell::RefCell::new(Vec::with_capacity(8));
 }
 
 /// 分片计数限速器。
 ///
-/// 读路径只抢一把分片锁（1/32 的竞争），键是 u64，热路径上没有字符串分配。
+/// 只有「某个来源第一次出现」才抢一把分片锁；之后同一来源的计数是原子的，
+/// 每个线程还缓存最近八个来源。压测与真实流量都落在同一条无锁路径上。
 pub struct RateLimiter {
-    shards: Vec<Mutex<HashMap<u64, Bucket>>>,
+    shards: Vec<Mutex<HashMap<u64, Arc<Bucket>>>>,
     limit: u32,
-    window: Duration,
+    window_ms: u64,
     ticks: AtomicU64,
 }
 
@@ -96,7 +111,7 @@ impl RateLimiter {
         Self {
             shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             limit,
-            window,
+            window_ms: window.as_millis().max(1) as u64,
             ticks: AtomicU64::new(0),
         }
     }
@@ -107,22 +122,59 @@ impl RateLimiter {
         (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize % SHARDS
     }
 
+    /// 取出（或建好）这个来源的计数器。线程本地命中时不加锁。
+    fn bucket_for(&self, key: u64) -> Arc<Bucket> {
+        RECENT.with(|cell| {
+            let mut recent = cell.borrow_mut();
+            if let Some((_, bucket)) = recent.iter().find(|(k, _)| *k == key) {
+                return bucket.clone();
+            }
+            let bucket = {
+                let mut map = match self.shards[Self::shard_of(key)].lock() {
+                    Ok(m) => m,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                map.entry(key)
+                    .or_insert_with(|| {
+                        Arc::new(Bucket {
+                            hits: AtomicU32::new(0),
+                            reset_ms: AtomicU64::new(0),
+                        })
+                    })
+                    .clone()
+            };
+            if recent.len() >= 8 {
+                recent.remove(0);
+            }
+            recent.push((key, bucket.clone()));
+            bucket
+        })
+    }
+
     /// `Ok(())` 放行；`Err(剩余秒数)` 拒绝。
     pub fn check(&self, key: u64) -> Result<(), u64> {
-        let mut map = match self.shards[Self::shard_of(key)].lock() {
-            Ok(m) => m,
-            Err(poisoned) => poisoned.into_inner(),
+        let now = mono_ms();
+        let bucket = self.bucket_for(key);
+        let mut reset = bucket.reset_ms.load(Ordering::Relaxed);
+
+        let hits = if now >= reset {
+            let next = now + self.window_ms;
+            if bucket
+                .reset_ms
+                .compare_exchange(reset, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                // 这一轮的第一个请求：直接把计数置 1，不必再加一次
+                bucket.hits.store(1, Ordering::Relaxed);
+                reset = next;
+                1
+            } else {
+                bucket.hits.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+            }
+        } else {
+            bucket.hits.fetch_add(1, Ordering::Relaxed).saturating_add(1)
         };
-        let now = Instant::now();
-        let bucket = map.entry(key).or_insert(Bucket { hits: 0, reset: now + self.window });
-        if now >= bucket.reset {
-            bucket.hits = 0;
-            bucket.reset = now + self.window;
-        }
-        bucket.hits = bucket.hits.saturating_add(1);
-        let hits = bucket.hits;
-        let left = bucket.reset.saturating_duration_since(now).as_secs().max(1);
-        drop(map);
+        let left = (reset.saturating_sub(now) / 1000).max(1);
 
         // 每 4096 次请求顺手清扫一个分片，长期运行也不会无限增长
         if self.ticks.fetch_add(1, Ordering::Relaxed) % 4096 == 0 {
@@ -135,10 +187,10 @@ impl RateLimiter {
         }
     }
 
-    fn sweep(&self, now: Instant) {
+    fn sweep(&self, now: u64) {
         let idx = (self.ticks.load(Ordering::Relaxed) / 4096) as usize % SHARDS;
         if let Ok(mut map) = self.shards[idx].lock() {
-            map.retain(|_, b| b.reset > now);
+            map.retain(|_, b| b.reset_ms.load(Ordering::Relaxed) > now);
         }
     }
 

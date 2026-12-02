@@ -1,0 +1,441 @@
+//! 界面文案的双语字典。
+//!
+//! 站点内容本身不翻译，只翻译「框架文字」：导航、按钮、提示、空状态。
+//! 默认跟随站点设置里的语言（默认中文），读者可以用顶部的小按钮切换，
+//! 选择写进 Cookie，下一次访问还是这门语言。
+
+use axum::http::HeaderMap;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// 界面语言
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    Zh,
+    En,
+}
+
+/// 语言选择的 Cookie 名
+pub const COOKIE: &str = "op_lang";
+
+tokio::task_local! {
+    /// 当前请求的界面语言。中间件进来时设一次，渲染时直接读，
+    /// 不必让每个 handler 都把语言一路传下去。
+    pub static LANG: Lang;
+}
+
+/// 当前任务里已经解析好的语言，没有就用中文。
+pub fn current() -> Option<Lang> {
+    LANG.try_with(|lang| *lang).ok()
+}
+
+impl Lang {
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Zh => "zh-CN",
+            Lang::En => "en",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Lang::Zh => "中",
+            Lang::En => "EN",
+        }
+    }
+
+    pub fn from_code(raw: &str) -> Option<Self> {
+        let value = raw.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "zh" | "zh-cn" | "zh-hans" | "zh-hant" | "cn" | "chinese" => Some(Lang::Zh),
+            "en" | "en-us" | "en-gb" | "english" => Some(Lang::En),
+            _ => None,
+        }
+    }
+
+    /// 从 Accept-Language 里挑一门支持的语言：按 q 值排序后取第一个认识的
+    pub fn from_accept(raw: &str) -> Option<Self> {
+        let mut items: Vec<(f32, Self)> = Vec::new();
+        for part in raw.split(',') {
+            let mut pieces = part.trim().split(';');
+            let tag = pieces.next().unwrap_or("").trim();
+            let mut q = 1.0f32;
+            for attr in pieces {
+                if let Some(v) = attr.trim().strip_prefix("q=") {
+                    q = v.parse().unwrap_or(1.0);
+                }
+            }
+            if let Some(lang) = Self::from_code(tag) {
+                items.push((q, lang));
+            }
+        }
+        items.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        items.first().map(|(_, lang)| *lang)
+    }
+}
+
+/// Cookie 优先，其次是站点默认语言，最后中文。
+pub fn from_headers(headers: &HeaderMap, site_default: &str) -> Lang {
+    if let Some(raw) = crate::security::cookie_value(headers, COOKIE) {
+        if let Some(lang) = Lang::from_code(&raw) {
+            return lang;
+        }
+    }
+    Lang::from_code(site_default).unwrap_or(Lang::Zh)
+}
+
+/// 主页语言（用于 `<html lang>`、RSS 的 language 字段）
+pub fn site_default(raw: &str) -> Lang {
+    Lang::from_code(raw).unwrap_or(Lang::Zh)
+}
+
+type Entry = (&'static str, &'static str);
+
+/// key → (中文, English)
+///
+/// 缺词时直接把 key 显示出来，方便发现漏翻，而不是悄悄退回中文。
+const TABLE: &[(&'static str, Entry)] = &[
+    // 通用
+    ("skip.content", ("跳到正文", "Skip to content")),
+    ("lang.switch", ("切换语言", "Switch language")),
+    ("lang.zh", ("中文", "中文")),
+    ("lang.en", ("English", "English")),
+    // 前台导航与页脚
+    ("nav.posts", ("文章", "Posts")),
+    ("nav.archive", ("归档", "Archive")),
+    ("nav.tags", ("标签", "Tags")),
+    ("nav.search", ("搜索", "Search")),
+    ("nav.theme", ("切换深色模式", "Toggle dark mode")),
+    ("nav.main", ("主导航", "Main navigation")),
+    ("nav.site", ("站点", "Site")),
+    ("footer.about", ("关于", "About")),
+    // 首页
+    ("home.latest", ("最新", "Latest")),
+    ("home.all", ("全部文章", "All posts")),
+    ("home.empty", ("还没有文章", "No posts yet")),
+    ("home.updated", ("更新于", "Updated")),
+    ("home.hero_kicker", ("工程 · 写作 · 阅读", "Engineer · Write · Read")),
+    // 分页
+    ("pager.prev", ("上一页", "Newer")),
+    ("pager.next", ("下一页", "Older")),
+    ("pager.page", ("第", "Page")),
+    ("pager.of", ("/", "of")),
+    ("pager.total", ("页", "pages")),
+    ("pager.aria", ("分页导航", "Pagination")),
+    // 文章页
+    ("post.toc", ("本文目录", "Contents")),
+    ("post.toc_mobile", ("本文目录", "Contents")),
+    ("post.sections", ("节", "sections")),
+    ("post.prev", ("上一篇", "Previous")),
+    ("post.next", ("下一篇", "Next")),
+    ("post.updated", ("更新于", "Updated")),
+    ("post.minutes", ("分钟读完", "min read")),
+    ("post.views", (" 次阅读", " views")),
+    ("post.characters", (" 字", " chars")),
+    ("post.back", ("← 全部文章", "← All posts")),
+    ("post.nav_label", ("上下篇", "Previous and next")),
+    ("post.toc_aria", ("文章目录", "Table of contents")),
+    ("post.tags", ("标签", "Tags")),
+    ("post.share", ("分享", "Share")),
+    // 归档
+    ("archive.title", ("归档", "Archive")),
+    ("archive.desc", ("按时间倒序浏览全部文章", "Every post, newest first")),
+    ("archive.count_line", ("按时间倒序，共", "Newest first, "),),
+    ("archive.count_tail", (" 篇。", " posts."),),
+    ("archive.before", ("共 ", "Total ")),
+    ("archive.after", (" 篇", " posts")),
+    ("archive.empty", ("还没有文章", "Nothing archived yet")),
+    // 标签
+    ("tags.title", ("标签", "Tags")),
+    ("tags.desc", ("按标签浏览全部文章", "Browse every post by tag")),
+    ("tags.hint", ("字号越大，这个主题下的文章越多。", "The bigger the word, the more posts under it.")),
+    ("tags.before", ("共 ", "Total ")),
+    ("tags.after", (" 个标签", " tags")),
+    ("tags.empty", ("还没有标签", "No tags yet")),
+    ("tag.title", ("标签", "Tag")),
+    ("tag.kicker", ("标签", "Tag")),
+    ("tag.view_all", ("查看全部标签", "All tags")),
+    ("tag.before", ("共 ", "Total ")),
+    ("tag.after", (" 篇", " posts")),
+    ("tag.empty", ("这个标签下还没有文章", "Nothing under this tag yet")),
+    // 搜索
+    ("search.title", ("搜索", "Search")),
+    ("search.placeholder", ("搜索标题与正文…", "Search titles and text…")),
+    ("search.button", ("搜索", "Search")),
+    ("search.empty", ("输入关键词开始搜索", "Type a keyword to start")),
+    ("search.none", ("没有找到相关内容", "Nothing matched")),
+    ("search.before", ("找到 ", "Found ")),
+    ("search.meta", ("站内搜索", "Search this site")),
+    ("search.after", (" 个结果", " results for")),
+    ("search.placeholder_wide", ("输入关键词，回车搜索", "Type a keyword and press Enter")),
+    ("search.found_zh", ("找到", "results for")),
+    ("search.tip", ("输入关键词开始搜索，支持标题、标签与正文。", "Type a keyword to search titles, tags and body text.")),
+    ("search.retry", ("没有找到相关内容，换个关键词试试。", "Nothing matched. Try another keyword.")),
+    ("search.hint", ("按标题、摘要与正文匹配，不区分大小写", "Matches titles, excerpts and body text, case-insensitive")),
+    // 列表与单位
+    ("search.aria", ("搜索文章", "Search posts")),
+    ("unit.posts", (" 篇", " posts")),
+    ("unit.tags", (" 个标签", " tags")),
+    ("unit.years", (" 年", " years")),
+    ("list.about", ("约 ", "about ")),
+    ("list.minutes", (" 分钟", " min read")),
+    // 404
+    ("notfound.title", ("页面不存在", "Page not found")),
+    ("notfound.heading", ("这一页不在纸上", "This page is not on paper")),
+    ("notfound.lead", ("你要找的内容可能被移动、删除，或者从未存在过。", "What you are looking for may have moved, been deleted, or never existed.")),
+    ("notfound.archive", ("翻翻归档", "Browse the archive")),
+    ("notfound.desc", ("这个地址没有内容，可能是链接写错了，或者文章已经搬走。", "Nothing lives at this address. The link may be wrong, or the post has moved.")),
+    ("notfound.home", ("返回首页", "Back to home")),
+    // 独立页面
+    ("page.about", ("关于", "About")),
+    ("page.updated", ("更新于", "Updated")),
+    ("page.toc", ("本页目录", "On this page")),
+    ("page.toc_aria", ("页面目录", "Page contents")),
+    ("page.sections", ("节", "sections")),
+    // 后台：导航
+    ("admin.backend", ("后台", "Admin")),
+    ("admin.nav.dashboard", ("概览", "Overview")),
+    ("admin.nav.posts", ("文章", "Posts")),
+    ("admin.nav.import", ("导入", "Import")),
+    ("admin.nav.media", ("媒体", "Media")),
+    ("admin.nav.backup", ("备份", "Backup")),
+    ("admin.nav.settings", ("设置", "Settings")),
+    ("admin.nav.site", ("站点", "Site")),
+    ("admin.logout", ("退出", "Sign out")),
+    ("admin.nav_label", ("后台导航", "Admin navigation")),
+    // 后台：登录
+    ("login.title", ("登录", "Sign in")),
+    ("login.subtitle", ("后台管理", "Admin")),
+    ("login.user", ("用户名", "Username")),
+    ("login.pass", ("密码", "Password")),
+    ("login.submit", ("登录", "Sign in")),
+    ("login.foot", ("Rust 驱动 · OnPaper", "Powered by Rust · OnPaper")),
+    ("login.error", ("用户名或密码不正确", "Wrong username or password")),
+    // 后台：概览
+    ("admin.overview", ("概览", "Overview")),
+    ("admin.new_post", ("写新文章", "New post")),
+    ("admin.stat.published", ("已发布", "Published")),
+    ("admin.stat.drafts", ("草稿", "Drafts")),
+    ("admin.stat.pages", ("独立页面", "Pages")),
+    ("admin.stat.tags", ("标签", "Tags")),
+    ("admin.stat.media", ("媒体文件", "Media files")),
+    ("admin.recent", ("最近文章", "Recent posts")),
+    ("admin.empty_posts", ("还没有文章", "No posts yet")),
+    ("admin.hot", ("本次运行热门", "Most read this run")),
+    ("admin.views_unit", (" 次", " views")),
+    ("admin.no_views", ("暂无访问记录", "No views yet")),
+    ("admin.cache_runtime", ("缓存与运行", "Cache and runtime")),
+    ("admin.cache_entries", ("页面缓存", "Cached pages")),
+    ("admin.entries_unit", (" 条", " entries")),
+    ("admin.hit_miss", ("命中 / 未命中", "Hits / misses")),
+    ("admin.hit_rate", ("命中率", "Hit rate")),
+    ("admin.uptime", ("运行时长", "Uptime")),
+    ("admin.views_run", ("本次浏览", "Views this run")),
+    ("admin.db", ("数据库", "Database")),
+    ("admin.media_size", ("媒体占用", "Media size")),
+    ("admin.clear_cache", ("清空页面缓存", "Clear page cache")),
+    // 后台：文章列表
+    ("admin.posts.title", ("文章", "Posts")),
+    ("admin.filter.published", ("已发布", "Published")),
+    ("admin.filter.drafts", ("草稿", "Drafts")),
+    ("admin.filter.pages", ("页面", "Pages")),
+    ("admin.col.title", ("标题", "Title")),
+    ("admin.col.status", ("状态", "Status")),
+    ("admin.col.time", ("时间", "Date")),
+    ("admin.col.tags", ("标签", "Tags")),
+    ("admin.col.actions", ("操作", "Actions")),
+    ("admin.status.published", ("已发布", "Published")),
+    ("admin.status.draft", ("草稿", "Draft")),
+    ("admin.edit", ("编辑", "Edit")),
+    ("admin.delete", ("删除", "Delete")),
+    ("admin.confirm_delete_pre", ("确定删除《", "Delete “")),
+    ("admin.confirm_delete_post", ("》？此操作不可恢复。", "”? This cannot be undone.")),
+    ("admin.empty_content", ("这里还没有内容。", "Nothing here yet.")),
+    // 后台：编辑器
+    ("admin.edit_new", ("写新文章", "New post")),
+    ("admin.edit_edit", ("编辑文章", "Edit post")),
+    ("admin.preview", ("预览 ↗", "Preview ↗")),
+    ("admin.save", ("保存", "Save")),
+    ("admin.saved", ("已保存", "Saved")),
+    ("admin.title_ph", ("文章标题", "Post title")),
+    ("admin.slug_ph", ("slug（留空则按标题自动生成）", "slug (blank = from title)")),
+    ("admin.md.link", ("链接", "Link")),
+    ("admin.md.quote", ("引用", "Quote")),
+    ("admin.md.code", ("代码", "Code")),
+    ("admin.md.list", ("列表", "List")),
+    ("admin.md.hr", ("分割线", "Divider")),
+    ("admin.md.preview", ("预览", "Preview")),
+    ("admin.md.smart", ("智能整理", "Smart format")),
+    ("admin.md.smart_title", ("把粘贴进来的富文本整理成干净的 Markdown", "Turn pasted rich text into clean Markdown")),
+    ("admin.md.upload", ("图片 / 视频", "Image / video")),
+    ("admin.field.status", ("状态", "Status")),
+    ("admin.field.kind", ("类型", "Type")),
+    ("admin.kind.post", ("文章", "Post")),
+    ("admin.kind.page", ("独立页面", "Page")),
+    ("admin.field.tags", ("标签（逗号分隔）", "Tags (comma separated)")),
+    ("admin.field.tags_ph", ("工程, 随笔", "engineering, notes")),
+    ("admin.field.excerpt", ("摘要", "Excerpt")),
+    ("admin.field.excerpt_ph", ("留空则自动从正文截取", "Blank = taken from the body")),
+    ("admin.field.lead", ("首屏引言", "Lead")),
+    ("admin.field.lead_ph", ("可选，一句点题的话", "Optional one-liner")),
+    ("admin.content_ph", ("用 Markdown 写正文…", "Write in Markdown…")),
+    ("admin.content_ph2", ("图片和视频可以直接拖进来。", "Images and videos can be dragged in.")),
+    ("admin.delete_this_post", ("删除这篇文章", "Delete this post")),
+    ("admin.delete_post_pre", ("确定删除这篇文章？", "Delete this post?")),
+    ("admin.delete_post_post", ("此操作不可恢复。", " This cannot be undone.")),
+    // 后台：导入
+    ("admin.import.title", ("智能导入", "Smart import")),
+    ("admin.import.done", ("导入完成", "Import complete")),
+    ("admin.import.from", ("已从 ", "Imported from ")),
+    ("admin.import.added", (" 新增", " added")),
+    ("admin.import.updated", (" 更新", " updated")),
+    ("admin.import.skipped", (" 跳过", " skipped")),
+    ("admin.import.media_chip", (" 媒体", " media")),
+    ("admin.import.warn_count", (" 条提示（不阻断导入）", " notices (import continues)")),
+    ("admin.import.written", ("文章已写入，图片地址已重写。可以去 <a href=\"/admin/posts\">文章列表</a> 检查，或继续导入。", "Posts are saved and image links rewritten. Check the <a href=\"/admin/posts\">post list</a>, or keep importing.")),
+    ("admin.import.preview", ("识别结果", "Detected")),
+    ("admin.import.chars", (" 字", " characters")),
+    ("admin.import.paragraphs", (" 段", " paragraphs")),
+    ("admin.import.headings", (" 标题", " headings")),
+    ("admin.import.images", (" 图", " images")),
+    ("admin.import.warn_tidy", (" 条整理提示", " formatting notices")),
+    ("admin.field.title", ("标题", "Title")),
+    ("admin.field.tags_auto_ph", ("自动识别，可修改", "Detected, editable")),
+    ("admin.field.lead_ph2", ("可留空", "Optional")),
+    ("admin.import.md_editable", ("Markdown（可继续修改）", "Markdown (editable)")),
+    ("admin.import.preview_pane", ("排版预览", "Preview")),
+    ("admin.import.publish", ("发布", "Publish")),
+    ("admin.import.save_draft", ("存为草稿", "Save as draft")),
+    ("admin.import.repaste", ("重新粘贴", "Paste again")),
+    ("admin.import.media_note", ("图片已存入媒体库；正文会经过同一套 HTML 过滤。", "Images went to the media library; the body passes the same HTML filter.")),
+    ("admin.import.paste_title", ("智能粘贴", "Smart paste")),
+    ("admin.import.paste_lead", ("公众号文章、Word 文档、网页正文、Notion、Markdown、纯文本——直接粘进来。会自动识别标题、摘要、标签，清理排版垃圾，图片（含内联 base64）一起入库。", "WeChat articles, Word documents, web pages, Notion, Markdown, plain text — paste it in. Titles, excerpts and tags are detected, layout junk is cleaned, and images (inline base64 included) are stored.")),
+    ("admin.import.placeholder", ("在这里 Ctrl+V 粘贴整篇文章…", "Paste a whole article here with Ctrl+V…")),
+    ("admin.import.placeholder2", ("支持带格式的富文本，也支持 Markdown 和没有格式的纯文本。", "Rich text, Markdown and plain text all work.")),
+    ("admin.import.recognize", ("识别并整理", "Detect and tidy")),
+    ("admin.import.shortcut", ("快速识别", "to detect")),
+    ("admin.import.migrate", ("一键迁移", "One-click migration")),
+    ("admin.import.migrate_lead", ("上传其他博客的备份包，自动识别平台、解析 frontmatter、搬迁图片并重写链接。", "Upload another blog's backup: the platform is detected, front matter parsed, images moved and links rewritten.")),
+    ("admin.import.formats", ("ZIP / JSON / XML / Markdown / HTML / TXT，最大 90MB", "ZIP / JSON / XML / Markdown / HTML / TXT, up to 90 MB")),
+    ("admin.import.start_migrate", ("开始迁移", "Start migration")),
+    ("admin.import.how", ("它是怎么识别的", "How it recognises")),
+    ("admin.import.how.rt", ("富文本 / 公众号", "Rich text / WeChat")),
+    ("admin.import.how.rt_desc", ("剥离 <code>section</code> 样式汤、<code>mso-</code> 属性与脚本，按语义转成标题、段落、引用、列表、表格和代码块。", "Strips <code>section</code> style soup, <code>mso-</code> attributes and scripts, then maps to headings, paragraphs, quotes, lists, tables and code blocks.")),
+    ("admin.import.how.hugo", ("Hugo / Hexo / Jekyll", "Hugo / Hexo / Jekyll")),
+    ("admin.import.how.hugo_desc", ("同时支持 <code>---</code> YAML 与 <code>+++</code> TOML frontmatter，识别 <code>draft</code>、日期、分类、<code>&lt;!-- more --&gt;</code>。", "Reads both <code>---</code> YAML and <code>+++</code> TOML front matter, including <code>draft</code>, dates, categories and <code>&lt;!-- more --&gt;</code>.")),
+    ("admin.import.how.halo", ("Halo / Ghost / WordPress", "Halo / Ghost / WordPress")),
+    ("admin.import.how.halo_desc", ("JSON 与 WXR 都会解析出标题、正文、标签、状态与时间；附件类记录自动跳过。", "JSON and WXR both yield title, body, tags, status and time; attachment records are skipped.")),
+    ("admin.import.how.media", ("图片与链接", "Images and links")),
+    ("admin.import.how.media_desc", ("压缩包里的图片按真实类型校验后写入 <code>uploads</code>，正文中的相对路径、<code>static/</code> 前缀会改写为新地址。", "Images in the archive are sniffed and written to <code>uploads</code>; relative paths and <code>static/</code> prefixes are rewritten.")),
+    // 后台：设置
+    ("admin.settings.title", ("设置", "Settings")),
+    ("admin.settings.site", ("站点信息", "Site")),
+    ("admin.field.site_title", ("站点标题", "Site title")),
+    ("admin.field.tagline", ("副标题", "Tagline")),
+    ("admin.field.description", ("站点描述", "Description")),
+    ("admin.field.author", ("作者", "Author")),
+    ("admin.field.footer", ("页脚文字", "Footer text")),
+    ("admin.field.base_url", ("站点地址（含协议，用于 RSS 与 Sitemap）", "Site URL (with scheme, used by RSS and sitemap)")),
+    ("admin.field.per_page", ("每页文章数", "Posts per page")),
+    ("admin.field.hero_kicker", ("首页眉标", "Hero kicker")),
+    ("admin.field.hero_title", ("首页大标题", "Hero title")),
+    ("admin.field.language", ("默认界面语言", "Default interface language")),
+    ("admin.language.zh", ("中文（简体）", "Chinese (Simplified)")),
+    ("admin.language.en", ("English", "English")),
+    ("admin.field.language_hint", ("读者仍可在页面顶部自行切换，选择会记在浏览器里。", "Readers can still switch at the top of the page; the choice is kept in their browser.")),
+    ("admin.save_settings", ("保存设置", "Save settings")),
+    ("admin.settings.account", ("账号安全", "Account security")),
+    ("admin.field.current_pass", ("当前密码", "Current password")),
+    ("admin.field.new_pass", ("新密码（至少 8 位）", "New password (at least 8 characters)")),
+    ("admin.field.confirm_pass", ("确认新密码", "Confirm new password")),
+    ("admin.change_pass", ("修改密码", "Change password")),
+    ("admin.runtime", ("运行信息", "Runtime")),
+    ("admin.current_user", ("当前账号", "Signed in as")),
+    ("admin.engine", ("引擎", "Engine")),
+    ("admin.cache_policy", ("缓存策略", "Cache policy")),
+    ("admin.cache_policy_value", ("渲染结果 + brotli/gzip 预压缩，ETag 协商", "Rendered bytes with brotli/gzip precompressed, ETag negotiation")),
+    // 后台：备份
+    ("admin.backup.title", ("备份", "Backup")),
+    ("admin.backup.heading", ("备份与迁移", "Backup and migration")),
+    ("admin.done", ("操作已完成", "Done")),
+    ("admin.export", ("导出", "Export")),
+    ("admin.backup.counts", ("文章 / 页面 / 草稿", "Posts / pages / drafts")),
+    ("admin.backup.media_files", ("媒体文件", "Media files")),
+    ("admin.backup.db_size", ("数据库体积", "Database size")),
+    ("admin.backup.download_json", ("下载完整备份（JSON）", "Download full backup (JSON)")),
+    ("admin.backup.download_zip", ("导出 Markdown 压缩包（ZIP）", "Export Markdown archive (ZIP)")),
+    ("admin.backup.json_note", ("<strong>JSON</strong>：含全部字段与站点设置，用于原样恢复或迁移到另一台机器。", "<strong>JSON</strong>: every field and site setting, for restoring as-is or moving to another machine.")),
+    ("admin.backup.zip_note", ("<strong>ZIP</strong>：每篇文章一个带 frontmatter 的 <code>.md</code>，可直接放进 Halo / Hexo / Hugo。", "<strong>ZIP</strong>: one <code>.md</code> with front matter per post, ready for Halo / Hexo / Hugo.")),
+    ("admin.backup.media_note", ("媒体文件不包含在导出里，请另行备份 <code>data/uploads</code> 目录。", "Media files are not included; back up <code>data/uploads</code> separately.")),
+    ("admin.backup.import", ("导入", "Import")),
+    ("admin.backup.import_hint", ("要迁移 Hugo / Halo / Hexo / Ghost / WordPress，建议用 <a href=\"/admin/import\">智能导入</a>：会一起搬迁图片并重写链接。", "Migrating from Hugo / Halo / Hexo / Ghost / WordPress? Use <a href=\"/admin/import\">smart import</a> — it moves images and rewrites links too.")),
+    ("admin.backup.import_confirm", ("导入会写入数据库，确定继续？", "Importing writes to the database. Continue?")),
+    ("admin.backup.choose_file", ("选择备份文件", "Choose a backup file")),
+    ("admin.backup.formats", ("支持 JSON / ZIP / XML / Markdown / HTML，最大 90MB", "JSON / ZIP / XML / Markdown / HTML, up to 90 MB")),
+    ("admin.backup.merge", ("合并（同 slug 覆盖，其余保留）", "Merge (same slug overwritten, the rest kept)")),
+    ("admin.backup.replace", ("覆盖（先自动快照，再清空）", "Replace (snapshot first, then wipe)")),
+    ("admin.backup.formats_note", ("除纸上备份外，也认 Hugo（YAML / TOML frontmatter）、Halo JSON、Hexo、Jekyll、Ghost、WordPress WXR 与 RSS/Atom。文章正文会经过同一套 HTML 过滤。", "Besides OnPaper backups, it reads Hugo (YAML / TOML front matter), Halo JSON, Hexo, Jekyll, Ghost, WordPress WXR and RSS/Atom. Every body goes through the same HTML filter.")),
+    ("admin.backup.start", ("开始导入", "Start import")),
+    ("admin.backup.advice", ("长期备份建议", "Long-term backup advice")),
+    ("admin.backup.advice1", ("数据库是单文件 <code>data/onpaper.redb</code>，停机后直接复制即可，但运行中复制可能不一致。", "The database is a single file, <code>data/onpaper.redb</code>. Copy it while stopped — a copy taken while running may be inconsistent.")),
+    ("admin.backup.advice2", ("更稳的做法是用上面的 JSON 导出，配合 <code>rsync -a data/uploads/</code> 一起同步到别处。", "Safer: export JSON above and sync <code>data/uploads/</code> with <code>rsync -a</code>.")),
+    ("admin.backup.advice3", ("想定时备份就写个 cron：先 <code>curl</code> 拉上面的 JSON，再 <code>rsync</code> 同步 <code>data/uploads</code>，两份一起进对象存储或另一台机器。", "For scheduled backups, a cron job that <code>curl</code>s the JSON and <code>rsync</code>s <code>data/uploads</code> gets both into object storage or another machine.")),
+    // 后台：媒体
+    ("admin.media.title", ("媒体", "Media")),
+    ("admin.upload", ("上传文件", "Upload")),
+    ("admin.write_post", ("写文章", "Write")),
+    ("admin.unit.files", (" 个文件", " files")),
+    ("admin.unit.images", (" 张", " images")),
+    ("admin.unit.refs", (" 处引用", " references")),
+    ("admin.media.usage", ("占用", "Used")),
+    ("admin.media.image", ("图片", "Images")),
+    ("admin.media.video", ("视频", "Video")),
+    ("admin.media.unused", ("未使用", "Unused")),
+    ("admin.copy_link", ("复制链接", "Copy link")),
+    ("admin.open", ("打开", "Open")),
+    ("admin.media.delete_pre", ("删除后引用它的文章会显示裂图，确定删除 ", "Posts using it will show a broken image. Delete ")),
+    ("admin.media.delete_post", ("？", "?")),
+    ("admin.media.empty", ("还没有上传过文件。写文章时把图片或视频拖进正文即可。", "No files yet. Drag images or videos into a post to upload them.")),
+    ("admin.tagline", ("页面渲染一次，命中即出字节", "Rendered once, served from bytes")),
+];
+
+fn map() -> &'static HashMap<&'static str, Entry> {
+    static MAP: OnceLock<HashMap<&'static str, Entry>> = OnceLock::new();
+    MAP.get_or_init(|| TABLE.iter().map(|(key, entry)| (*key, *entry)).collect())
+}
+
+/// 取一条文案。缺词时返回一个显眼的占位，方便发现漏翻。
+pub fn t(lang: Lang, key: &str) -> &'static str {
+    match map().get(key) {
+        Some((zh, en)) => match lang {
+            Lang::Zh => zh,
+            Lang::En => en,
+        },
+        None => "⋯",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_languages_cover_every_key() {
+        for (key, (zh, en)) in TABLE {
+            assert!(!zh.trim().is_empty(), "中文缺失: {key}");
+            assert!(!en.trim().is_empty(), "英文缺失: {key}");
+        }
+    }
+
+    #[test]
+    fn unknown_key_falls_back_to_a_placeholder() {
+        assert_eq!(t(Lang::Zh, "no.such.key"), "⋯");
+    }
+
+    #[test]
+    fn language_tags_are_recognised() {
+        assert_eq!(Lang::from_code("zh-CN"), Some(Lang::Zh));
+        assert_eq!(Lang::from_code("en-US"), Some(Lang::En));
+        assert_eq!(Lang::from_code("fr"), None);
+    }
+}

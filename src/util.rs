@@ -24,6 +24,14 @@ pub fn fmt_date_zh(ts: i64) -> String {
     format!("{} 年 {} 月 {} 日", d.format("%Y"), d.format("%-m"), d.format("%-d"))
 }
 
+/// 按界面语言格式化日期：中文「2026 年 12 月 1 日」，英文「Dec 1, 2026」。
+pub fn fmt_date(ts: i64, lang: crate::i18n::Lang) -> String {
+    match lang {
+        crate::i18n::Lang::Zh => fmt_date_zh(ts),
+        crate::i18n::Lang::En => local(ts).format("%b %-d, %Y").to_string(),
+    }
+}
+
 /// 2026-11-28
 pub fn fmt_iso(ts: i64) -> String {
     local(ts).format("%Y-%m-%d").to_string()

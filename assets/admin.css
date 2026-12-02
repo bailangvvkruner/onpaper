@@ -1764,3 +1764,8 @@ select {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ------------------------- 间距工具类 ------------------------- */
+/* 取代模板里的行内 style，配合 CSP style-src 'self' */
+.mt-18 { margin-top: 18px; }
+.mt-tight { margin-top: -6px; }

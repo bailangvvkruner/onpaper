@@ -2,6 +2,7 @@ mod admin;
 mod archive;
 mod backup;
 mod guard;
+mod i18n;
 mod importer;
 mod markdown;
 mod media;
@@ -29,7 +30,6 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
-use minijinja::Environment;
 
 use model::SiteData;
 
@@ -53,7 +53,7 @@ pub struct AppState {
     pub store: Arc<store::Store>,
     pub data: Arc<ArcSwap<SiteData>>,
     pub cache: Arc<render::PageCache>,
-    pub env: Arc<Environment<'static>>,
+    pub env: Arc<render::Envs>,
     pub assets: Arc<render::Assets>,
     pub media: Arc<media::MediaIndex>,
     pub sessions: Arc<security::SessionStore>,
@@ -183,7 +183,10 @@ async fn run() -> anyhow::Result<()> {
     }
     let env_handle = render::templates(&templates_dir)?;
     // 预热一次，尽早暴露模板语法错误
-    let _ = env_handle.get_template("index.html").map(|t| t.source().len());
+    let _ = env_handle
+        .of(i18n::Lang::Zh)
+        .get_template("index.html")
+        .map(|t| t.source().len());
 
     let assets = render::Assets::load(&assets_dir)?;
     let media_index = Arc::new(media::MediaIndex::load(&data_dir));
@@ -317,6 +320,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/favicon.svg", get(web::favicon))
         .route("/favicon.ico", get(web::favicon))
         .route("/healthz", get(web::health))
+        .route("/lang/{code}", get(web::set_lang))
         .route("/assets/{*path}", get(web::asset))
         .route("/uploads/{*path}", get(web::upload_file))
         .route("/admin/login", get(admin::login_page).post(admin::login_submit))
@@ -390,6 +394,28 @@ async fn security_headers(
     let headers = res.headers_mut();
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     if !lean {
+        // 页面正文随语言变化（Cookie / Accept-Language），共享缓存必须知道这件事，
+        // 否则 CDN 上中文页会被喂给英文用户
+        if headers
+            .get(header::CONTENT_TYPE)
+            .map(|ct| ct.as_bytes().starts_with(b"text/html"))
+            .unwrap_or(false)
+        {
+            headers.insert(
+                header::VARY,
+                HeaderValue::from_static("Accept-Encoding, Cookie"),
+            );
+            // 只给文档加：媒体文件要允许站外引用（RSS 阅读器、图床），
+            // 加了 same-origin 会把热链和订阅里的图一起挡掉
+            headers.insert(
+                HeaderName::from_static("cross-origin-resource-policy"),
+                HeaderValue::from_static("same-origin"),
+            );
+        }
+        headers.insert(
+            HeaderName::from_static("x-permitted-cross-domain-policies"),
+            HeaderValue::from_static("none"),
+        );
         headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
         headers.insert(
             header::REFERRER_POLICY,
@@ -407,14 +433,17 @@ async fn security_headers(
             HeaderName::from_static("x-dns-prefetch-control"),
             HeaderValue::from_static("off"),
         );
-        // 前台与后台统一收紧：内联脚本已外置，不再需要 unsafe-inline
+        // 前台与后台统一收紧：内联脚本与内联样式都已外置，
+        // style-src 也不再需要 unsafe-inline（模板里的行内 style 已换成 class）
         if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
             headers.insert(
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(
-                    "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; \
-                     style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; \
-                     base-uri 'self'; form-action 'self'; frame-ancestors 'self'",
+                    "default-src 'self'; script-src 'self'; style-src 'self'; \
+                     img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; \
+                     connect-src 'self'; object-src 'none'; frame-src 'none'; \
+                     worker-src 'none'; manifest-src 'self'; base-uri 'none'; \
+                     form-action 'self'; frame-ancestors 'self'",
                 ),
             );
         }

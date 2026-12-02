@@ -85,6 +85,8 @@ pub struct SettingsForm {
     #[serde(default)]
     pub hero_title: String,
     #[serde(default)]
+    pub language: String,
+    #[serde(default)]
     pub _csrf: String,
 }
 
@@ -153,11 +155,12 @@ pub struct ImportQuery {
 /* ---------------------------- 鉴权中间件 ---------------------------- */
 
 pub async fn require_admin(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
+    let lang = crate::i18n::from_headers(req.headers(), &st.data.load().settings.language);
     let token = security::cookie_value(req.headers(), SESSION_COOKIE);
     if let Some(token) = token {
         if let Some(session) = st.sessions.get(&token) {
             req.extensions_mut().insert(AdminUser { username: session.user, token });
-            return next.run(req).await;
+            return crate::i18n::LANG.scope(lang, next.run(req)).await;
         }
     }
     if req.method() == axum::http::Method::GET {
@@ -185,8 +188,15 @@ fn client_ip(headers: &HeaderMap, addr: SocketAddr, trust_proxy: bool) -> String
     guard::real_ip(headers, addr, trust_proxy).to_string()
 }
 
+/// 后台语言从 context 里的 `lang` 读；缺省用站点默认语言。
 fn admin_page(st: &AppState, name: &str, ctx: minijinja::Value) -> Response {
-    match render::render(st, name, ctx) {
+    let lang = ctx
+        .get_attr("lang")
+        .ok()
+        .and_then(|v| v.as_str().and_then(crate::i18n::Lang::from_code))
+        .or_else(crate::i18n::current)
+        .unwrap_or_else(|| crate::i18n::site_default(&st.data.load().settings.language));
+    match render::render(st, lang, name, ctx) {
         Ok(html) => render::html_response(html, "no-store"),
         Err(err) => {
             tracing::error!("后台页面渲染失败 {name}: {err:#}");
@@ -208,10 +218,11 @@ pub async fn login_page(State(st): State<AppState>, headers: HeaderMap) -> Respo
         }
     }
     let data = st.data.load_full();
+    let lang = crate::i18n::from_headers(&headers, &data.settings.language);
     admin_page(
         &st,
         "admin/login.html",
-        context! { site => &data.settings, error => false },
+        context! { site => &data.settings, error => false, lang => lang.code() },
     )
 }
 
@@ -319,7 +330,12 @@ fn login_reject(
     let mut res = admin_page(
         st,
         "admin/login.html",
-        context! { site => settings, error => true, message => message },
+        context! {
+            site => settings,
+            error => true,
+            message => message,
+            lang => crate::i18n::site_default(&settings.language).code(),
+        },
     );
     if let Some(secs) = retry_after {
         *res.status_mut() = StatusCode::TOO_MANY_REQUESTS;
@@ -721,6 +737,11 @@ pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(
     settings.hero_kicker = limited(&form.hero_kicker, 60);
     settings.hero_title = limited(&form.hero_title, 120);
     settings.per_page = form.per_page.trim().parse::<usize>().unwrap_or(8).clamp(1, 50);
+    // 只认这两种，别的一律回到中文
+    settings.language = match form.language.trim() {
+        "en" => "en".to_string(),
+        _ => "zh-CN".to_string(),
+    };
     settings.updated_at = util::now_secs();
 
     if let Err(err) = st.store.save_settings(&settings) {

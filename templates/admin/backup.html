@@ -1,70 +1,68 @@
 {% extends "admin/layout.html" %}
 
-{% block title %}备份{% endblock %}
-{% block heading %}备份与迁移{% endblock %}
+{% block title %}{{ t('admin.backup.title') }}{% endblock %}
+{% block heading %}{{ t('admin.backup.heading') }}{% endblock %}
 
 {% block content %}
-{% if ok %}<p class="notice ok">{{ detail | default("操作已完成") }}</p>{% endif %}
+{% if ok %}<p class="notice ok">{{ detail | default(t('admin.done')) }}</p>{% endif %}
 {% if error %}<p class="notice error">{{ error }}</p>{% endif %}
 
 <div class="backup-grid">
   <section class="panel">
-    <h2 class="panel-title">导出</h2>
+    <h2 class="panel-title">{{ t('admin.export') }}</h2>
     <dl class="kv">
-      <div class="kv-row"><dt>文章 / 页面 / 草稿</dt><dd>{{ stats.posts }}</dd></div>
-      <div class="kv-row"><dt>媒体文件</dt><dd>{{ stats.media_count }} 个 · {{ stats.media_size }}</dd></div>
-      <div class="kv-row"><dt>数据库体积</dt><dd>{{ stats.db_size }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.backup.counts') }}</dt><dd>{{ stats.posts }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.backup.media_files') }}</dt><dd>{{ stats.media_count }}{{ t('admin.unit.files') }} · {{ stats.media_size }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.backup.db_size') }}</dt><dd>{{ stats.db_size }}</dd></div>
     </dl>
 
-    <div class="stack-form" style="margin-top:18px">
-      <a class="btn" href="/admin/backup/export.json">下载完整备份（JSON）</a>
-      <a class="btn btn-ghost" href="/admin/backup/export.zip">导出 Markdown 压缩包（ZIP）</a>
+    <div class="stack-form mt-18">
+      <a class="btn" href="/admin/backup/export.json">{{ t('admin.backup.download_json') }}</a>
+      <a class="btn btn-ghost" href="/admin/backup/export.zip">{{ t('admin.backup.download_zip') }}</a>
     </div>
 
-    <ul class="backup-list" style="margin-top:18px">
-      <li><strong>JSON</strong>：含全部字段与站点设置，用于原样恢复或迁移到另一台机器。</li>
-      <li><strong>ZIP</strong>：每篇文章一个带 frontmatter 的 <code>.md</code>，可直接放进 Halo / Hexo / Hugo。</li>
-      <li>媒体文件不包含在导出里，请另行备份 <code>data/uploads</code> 目录。</li>
+    <ul class="backup-list mt-18">
+      <li>{{ t('admin.backup.json_note') | safe }}</li>
+      <li>{{ t('admin.backup.zip_note') | safe }}</li>
+      <li>{{ t('admin.backup.media_note') | safe }}</li>
     </ul>
   </section>
 
   <section class="panel">
-    <h2 class="panel-title">导入</h2>
-    <p class="side-hint" style="margin-top:-6px">
-      要迁移 Hugo / Halo / Hexo / Ghost / WordPress，建议用
-      <a href="/admin/import">智能导入</a>：会一起搬迁图片并重写链接。
+    <h2 class="panel-title">{{ t('admin.backup.import') }}</h2>
+    <p class="side-hint mt-tight">
+      {{ t('admin.backup.import_hint') | safe }}
     </p>
-    <form method="post" action="/admin/backup/import" enctype="multipart/form-data" class="stack-form" data-confirm="导入会写入数据库，确定继续？">
+    <form method="post" action="/admin/backup/import" enctype="multipart/form-data" class="stack-form" data-confirm="{{ t('admin.backup.import_confirm') }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
 
       <label class="dropzone">
         <input type="file" name="file" accept=".json,.zip,.xml,.md,.markdown,.html,.htm,.txt" required>
-        <strong>选择备份文件</strong>
-        <span>支持 JSON / ZIP / XML / Markdown / HTML，最大 90MB</span>
+        <strong>{{ t('admin.backup.choose_file') }}</strong>
+        <span>{{ t('admin.backup.formats') }}</span>
         <span class="dropzone-file"></span>
       </label>
 
       <div class="radio-row">
-        <label><input type="radio" name="mode" value="merge" checked> 合并（同 slug 覆盖，其余保留）</label>
-        <label><input type="radio" name="mode" value="replace"> 覆盖（先自动快照，再清空）</label>
+        <label><input type="radio" name="mode" value="merge" checked> {{ t('admin.backup.merge') }}</label>
+        <label><input type="radio" name="mode" value="replace"> {{ t('admin.backup.replace') }}</label>
       </div>
 
       <p class="side-hint">
-        除纸上备份外，也认 Hugo（YAML / TOML frontmatter）、Halo JSON、Hexo、
-        Jekyll、Ghost、WordPress WXR 与 RSS/Atom。文章正文会经过同一套 HTML 过滤。
+        {{ t('admin.backup.formats_note') }}
       </p>
 
-      <button class="btn" type="submit">开始导入</button>
+      <button class="btn" type="submit">{{ t('admin.backup.start') }}</button>
     </form>
   </section>
 </div>
 
 <section class="panel">
-  <h2 class="panel-title">长期备份建议</h2>
+  <h2 class="panel-title">{{ t('admin.backup.advice') }}</h2>
   <ul class="backup-list">
-    <li>数据库是单文件 <code>data/onpaper.redb</code>，停机后直接复制即可，但运行中复制可能不一致。</li>
-    <li>更稳的做法是用上面的 JSON 导出，配合 <code>rsync -a data/uploads/</code> 一起同步到别处。</li>
-    <li>想定时备份就写个 cron：先 <code>curl</code> 拉上面的 JSON，再 <code>rsync</code> 同步 <code>data/uploads</code>，两份一起进对象存储或另一台机器。</li>
+    <li>{{ t('admin.backup.advice1') | safe }}</li>
+    <li>{{ t('admin.backup.advice2') | safe }}</li>
+    <li>{{ t('admin.backup.advice3') | safe }}</li>
   </ul>
 </section>
 {% endblock %}

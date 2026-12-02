@@ -3,6 +3,65 @@
 (function () {
   'use strict';
 
+  // 后台提示语跟随界面语言，避免英文界面里冒出中文
+  var LANG = document.body && document.body.getAttribute('data-lang') === 'en' ? 'en' : 'zh';
+  var T = {
+    zh: {
+      untitled: '未命名草稿',
+      mdHint: '支持 Markdown',
+      emptyBody: '正文是空的',
+      tidying: '整理中…',
+      tidied: '已整理',
+      tidyFail: '整理失败',
+      detecting: '识别粘贴内容…',
+      converted: '已转为 Markdown',
+      plainPasted: '已按纯文本粘贴',
+      uploading: '上传中…',
+      uploadFail: '上传失败',
+      inserted: '已插入',
+      files: '个文件',
+      previewFail: '预览加载失败',
+      previewOn: '预览',
+      previewOff: '关闭预览',
+      draftFound: '检测到未保存的本地草稿',
+      restore: '恢复',
+      discard: '丢弃',
+      chars: '字',
+      uploadFailAlert: '上传失败，请确认文件类型与大小',
+      copied: '已复制',
+      boldPh: '加粗文字',
+      italicPh: '斜体',
+      linkPh: '链接文字'
+    },
+    en: {
+      untitled: 'Untitled draft',
+      mdHint: 'Markdown',
+      emptyBody: 'The body is empty',
+      tidying: 'Tidying…',
+      tidied: 'Tidied',
+      tidyFail: 'Tidy failed',
+      detecting: 'Reading pasted content…',
+      converted: 'Converted to Markdown',
+      plainPasted: 'Pasted as plain text',
+      uploading: 'Uploading…',
+      uploadFail: 'Upload failed',
+      inserted: 'Inserted',
+      files: 'files',
+      previewFail: 'Preview failed',
+      previewOn: 'Preview',
+      previewOff: 'Close preview',
+      draftFound: 'Unsaved local draft',
+      restore: 'Restore',
+      discard: 'Discard',
+      chars: 'chars',
+      uploadFailAlert: 'Upload failed. Check the file type and size.',
+      copied: 'Copied',
+      boldPh: 'bold text',
+      italicPh: 'italic',
+      linkPh: 'link text'
+    }
+  }[LANG];
+
   /* ---------------- CSRF ---------------- */
   // op_csrf 故意不是 HttpOnly：双重提交模式下前端要把它回传给服务端。
   // 自定义头跨域表单无法伪造，比表单字段更严一层。
@@ -67,7 +126,7 @@
   }
 
   function fillMeta(json) {
-    if (titleInput && !titleInput.value.trim() && json.title && json.title !== '未命名草稿') {
+    if (titleInput && !titleInput.value.trim() && json.title && json.title !== T.untitled) {
       titleInput.value = json.title;
     }
     fillIfEmpty('input[name="tags"]', json.tags);
@@ -80,7 +139,7 @@
     hint.textContent = text;
     if (reset) {
       setTimeout(function () {
-        hint.textContent = '支持 Markdown';
+        hint.textContent = T.mdHint;
       }, 2200);
     }
   }
@@ -114,13 +173,13 @@
       insertLine('### ');
     },
     bold: function () {
-      surround('**', '**', '加粗文字');
+      surround('**', '**', T.boldPh);
     },
     italic: function () {
-      surround('*', '*', '斜体');
+      surround('*', '*', T.italicPh);
     },
     link: function () {
-      surround('[', '](https://)', '链接文字');
+      surround('[', '](https://)', T.linkPh);
     },
     quote: function () {
       insertLine('> ');
@@ -182,18 +241,18 @@
   if (smartBtn) {
     smartBtn.addEventListener('click', function () {
       if (!textarea.value.trim()) {
-        setHint('正文是空的', true);
+        setHint(T.emptyBody, true);
         return;
       }
-      setHint('整理中…');
+      setHint(T.tidying);
       smartRequest(textarea.value)
         .then(function (json) {
           replaceAll(json.markdown);
           fillMeta(json);
-          setHint('已整理 · ' + json.format, true);
+          setHint(T.tidied + ' · ' + json.format, true);
         })
         .catch(function (err) {
-          setHint(err.message || '整理失败', true);
+          setHint(err.message || T.tidyFail, true);
         });
     });
   }
@@ -209,16 +268,16 @@
     e.preventDefault();
     var start = textarea.selectionStart;
     var end = textarea.selectionEnd;
-    setHint('识别粘贴内容…');
+    setHint(T.detecting);
     smartRequest(html)
       .then(function (json) {
         insertAt(json.markdown, start, end);
         fillMeta(json);
-        setHint('已转为 Markdown · ' + json.format, true);
+        setHint(T.converted + ' · ' + json.format, true);
       })
       .catch(function () {
         insertAt(plain || '', start, end);
-        setHint('已按纯文本粘贴', true);
+        setHint(T.plainPasted, true);
       });
   });
 
@@ -227,7 +286,7 @@
     var data = new FormData();
     data.append('_csrf', csrfToken());
     data.append('file', file);
-    setHint('上传中…');
+    setHint(T.uploading);
     return fetch('/admin/upload', {
       method: 'POST',
       body: data,
@@ -265,10 +324,10 @@
             .then(function (json) {
               var item = (json.files && json.files[0]) || { url: json.url };
               insertMedia(file, item);
-              setHint('已插入 ' + list.length + ' 个文件', true);
+              setHint(T.inserted + ' ' + list.length + ' ' + T.files, true);
             })
             .catch(function (err) {
-              setHint(err.message || '上传失败', true);
+              setHint(err.message || T.uploadFail, true);
             });
         });
       }, Promise.resolve()).then(function () {
@@ -299,10 +358,10 @@
           return uploadFile(file)
             .then(function (json) {
               insertMedia(file, (json.files && json.files[0]) || { url: json.url });
-              setHint('已插入', true);
+              setHint(T.inserted, true);
             })
             .catch(function (err) {
-              setHint(err.message || '上传失败', true);
+              setHint(err.message || T.uploadFail, true);
             });
         });
       }, Promise.resolve());
@@ -338,7 +397,7 @@
       })
       .catch(function (err) {
         if (err && err.name === 'AbortError') return;
-        if (seq === previewSeq) preview.innerHTML = '<p class="side-hint">预览加载失败</p>';
+        if (seq === previewSeq) preview.innerHTML = '<p class="side-hint">' + T.previewFail + '</p>';
       });
   }
 
@@ -349,7 +408,7 @@
       if (!on) split.classList.add('is-single');
       else split.classList.remove('is-single');
       previewBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
-      previewBtn.textContent = on ? '关闭预览' : '预览';
+      previewBtn.textContent = on ? T.previewOff : T.previewOn;
       if (on) {
         lastPreviewed = null;
         renderPreview();
@@ -411,7 +470,7 @@
           var bar = document.createElement('div');
           bar.className = 'notice';
           bar.innerHTML =
-            '检测到未保存的本地草稿 <button type="button" class="link-btn" data-restore>恢复</button> · <button type="button" class="link-btn" data-discard>丢弃</button>';
+            T.draftFound + ' <button type="button" class="link-btn" data-restore>' + T.restore + '</button> · <button type="button" class="link-btn" data-discard>' + T.discard + '</button>';
           main.insertBefore(bar, main.firstChild);
           bar.querySelector('[data-restore]').addEventListener('click', function () {
             textarea.value = saved.content;
@@ -472,7 +531,7 @@
     countQueued = false;
     var chars = textarea.value.replace(/\s/g, '').length;
     var el = document.querySelector('[data-count]');
-    if (el) el.textContent = chars + ' 字';
+    if (el) el.textContent = chars + ' ' + T.chars;
   }
   function scheduleCount() {
     if (countQueued) return;
@@ -509,7 +568,7 @@
           if (done > 0) window.location.reload();
           else {
             mediaInput.disabled = false;
-            window.alert('上传失败，请确认文件类型与大小');
+            window.alert(T.uploadFailAlert);
           }
         });
       });
@@ -521,7 +580,7 @@
         var text = btn.getAttribute('data-copy');
         var done = function () {
           var old = btn.textContent;
-          btn.textContent = '已复制';
+          btn.textContent = T.copied;
           setTimeout(function () {
             btn.textContent = old;
           }, 1500);

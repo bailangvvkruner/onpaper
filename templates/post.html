@@ -11,17 +11,17 @@
 
 <article class="post">
   <header class="post-header">
-    <a class="back-link" href="/">← 全部文章</a>
+    <a class="back-link" href="/">{{ t('post.back') }}</a>
     <h1 class="post-title">{{ post.title }}</h1>
     <div class="post-meta">
       <time datetime="{{ post.date_iso }}">{{ post.date_text }}</time>
       <span class="dot" aria-hidden="true">·</span>
-      <span>约 {{ post.minutes }} 分钟</span>
+      <span>{{ t('list.about') }}{{ post.minutes }}{{ t('list.minutes') }}</span>
       <span class="dot" aria-hidden="true">·</span>
-      <span>{{ post.characters }} 字</span>
+      <span>{{ post.characters }}{{ t('post.characters') }}</span>
       {% if post.views > 0 %}
       <span class="dot" aria-hidden="true">·</span>
-      <span>{{ post.views }} 次阅读</span>
+      <span>{{ post.views }}{{ t('post.views') }}</span>
       {% endif %}
     </div>
     {% if post.tags %}
@@ -33,7 +33,7 @@
 
   {% if post.toc %}
   <details class="toc-mobile">
-    <summary>本文目录 · {{ post.toc | length }} 节</summary>
+    <summary>{{ t('post.toc') }} · {{ post.toc | length }}{{ t('post.sections') }}</summary>
     <ol class="toc-list">
       {% for item in post.toc %}
       <li class="toc-item toc-l{{ item.level }}"><a href="#{{ item.id }}">{{ item.text }}</a></li>
@@ -46,8 +46,8 @@
     <div class="prose" id="article">{{ post.html | safe }}</div>
     <aside class="post-aside">
       {% if post.toc %}
-      <nav class="toc" aria-label="文章目录">
-        <h2 class="toc-title">本文目录</h2>
+      <nav class="toc" aria-label="{{ t('post.toc_aria') }}">
+        <h2 class="toc-title">{{ t('post.toc') }}</h2>
         <ol class="toc-list">
           {% for item in post.toc %}
           <li class="toc-item toc-l{{ item.level }}"><a href="#{{ item.id }}">{{ item.text }}</a></li>
@@ -59,16 +59,16 @@
   </div>
 
   {% if post.prev or post.next %}
-  <nav class="post-nav" aria-label="上下篇">
+  <nav class="post-nav" aria-label="{{ t('post.nav_label') }}">
     {% if post.prev %}
     <a class="post-nav-item post-nav-prev" href="/post/{{ post.prev.slug }}">
-      <span class="post-nav-label">← 上一篇</span>
+      <span class="post-nav-label">← {{ t('post.prev') }}</span>
       <span class="post-nav-title">{{ post.prev.title }}</span>
     </a>
     {% endif %}
     {% if post.next %}
     <a class="post-nav-item post-nav-next" href="/post/{{ post.next.slug }}">
-      <span class="post-nav-label">下一篇 →</span>
+      <span class="post-nav-label">{{ t('post.next') }} →</span>
       <span class="post-nav-title">{{ post.next.title }}</span>
     </a>
     {% endif %}

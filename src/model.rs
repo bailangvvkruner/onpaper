@@ -69,7 +69,14 @@ pub struct Settings {
     pub per_page: usize,
     pub hero_kicker: String,
     pub hero_title: String,
+    /// 站点默认界面语言：zh-CN / en。旧数据没有这一项时按中文兜底。
+    #[serde(default = "default_language")]
+    pub language: String,
     pub updated_at: i64,
+}
+
+fn default_language() -> String {
+    "zh-CN".into()
 }
 
 impl Default for Settings {
@@ -84,6 +91,7 @@ impl Default for Settings {
             per_page: 8,
             hero_kicker: "Engineer · Write · Read".into(),
             hero_title: "写代码，也写点别的。".into(),
+            language: "zh-CN".into(),
             updated_at: 0,
         }
     }
@@ -188,6 +196,7 @@ pub struct SearchDoc {
     pub title_lower: String,
     pub excerpt: String,
     pub date_text: String,
+    pub ts: i64,
     pub plain: String,
     pub haystack: String,
 }
@@ -204,6 +213,7 @@ impl SearchDoc {
             title_lower,
             excerpt: post.excerpt.clone(),
             date_text: crate::util::fmt_date_zh(post.sort_ts()),
+            ts: post.sort_ts(),
             plain,
             haystack,
         }

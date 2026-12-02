@@ -1,17 +1,17 @@
 {% extends "base.html" %}
 
-{% block title %}{% if q %}搜索「{{ q }}」· {% endif %}{{ site.title }}{% endblock %}
-{% block description %}站内搜索{% endblock %}
+{% block title %}{% if q %}{{ t('search.title') }}「{{ q }}」· {% endif %}{{ site.title }}{% endblock %}
+{% block description %}{{ t('search.meta') }}{% endblock %}
 
 {% block content %}
 <section class="shell page-head">
-  <h1 class="page-title">搜索</h1>
+  <h1 class="page-title">{{ t('search.title') }}</h1>
   <form class="search-field search-field-wide" action="/search" method="get" role="search">
     <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M16 16l4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/></svg>
-    <input type="search" name="q" value="{{ q }}" placeholder="输入关键词，回车搜索" aria-label="搜索关键词" autofocus>
+    <input type="search" name="q" value="{{ q }}" placeholder="{{ t('search.placeholder_wide') }}" aria-label="{{ t('search.aria') }}" autofocus>
   </form>
   {% if q %}
-  <p class="page-desc">「{{ q }}」找到 {{ count }} 个结果</p>
+  <p class="page-desc">{% if lang == 'en' %}{{ count }}{{ t('search.after') }} “{{ q }}”{% else %}「{{ q }}」{{ t('search.before') }}{{ count }}{{ t('search.after') }}{% endif %}</p>
   {% endif %}
 </section>
 
@@ -27,7 +27,7 @@
     </article>
     {% endfor %}
   </div>
-  {% if q and not hits %}<p class="empty-state">没有找到相关内容，换个关键词试试。</p>{% endif %}
-  {% if not q %}<p class="empty-state">输入关键词开始搜索，支持标题、标签与正文。</p>{% endif %}
+  {% if q and not hits %}<p class="empty-state">{{ t('search.retry') }}</p>{% endif %}
+  {% if not q %}<p class="empty-state">{{ t('search.tip') }}</p>{% endif %}
 </section>
 {% endblock %}

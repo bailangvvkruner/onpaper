@@ -3,7 +3,7 @@ use std::io::SeekFrom;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use minijinja::context;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -14,7 +14,7 @@ use crate::{markdown, media, render, util, AppState};
 
 #[derive(Debug, Deserialize)]
 pub struct PageQuery {
-    pub page: Option<usize>,
+    pub page: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -35,13 +35,13 @@ fn tag_refs(data: &SiteData, names: &[String]) -> Vec<TagRef> {
         .collect()
 }
 
-fn to_card(post: &Post, data: &SiteData) -> PostCard {
+fn to_card(post: &Post, data: &SiteData, lang: crate::i18n::Lang) -> PostCard {
     PostCard {
         id: post.id.clone(),
         slug: post.slug.clone(),
         title: post.title.clone(),
         excerpt: post.excerpt.clone(),
-        date_text: util::fmt_date_zh(post.sort_ts()),
+        date_text: util::fmt_date(post.sort_ts(), lang),
         date_iso: util::fmt_iso(post.sort_ts()),
         date_short: util::fmt_short(post.sort_ts()),
         minutes: markdown::reading_minutes(&markdown::plain_text(&post.content)),
@@ -81,46 +81,57 @@ fn last_modified(data: &SiteData) -> i64 {
         .unwrap_or(0)
 }
 
-pub fn not_found(st: &AppState) -> Response {
-    if let Some(page) = st.cache.peek("404") {
-        let mut res = page.respond(&HeaderMap::new());
+pub fn not_found(st: &AppState, headers: &HeaderMap, lang: crate::i18n::Lang) -> Response {
+    let key = if lang == crate::i18n::Lang::En { "404:en" } else { "404:zh" };
+    if let Some(page) = st.cache.peek(key) {
+        let mut res = page.respond(headers);
         *res.status_mut() = StatusCode::NOT_FOUND;
         return res;
     }
     let data = st.data.load_full();
     let html = render::render(
         st,
+        lang,
         "404.html",
         context! { site => &data.settings, nav => "" },
     )
     .unwrap_or_else(|_| "<h1>404</h1>".to_string());
     let page = std::sync::Arc::new(render::CachedPage::new(html, 0, "public, max-age=60"));
-    st.cache.insert("404".to_string(), page.clone());
-    let mut res = page.respond(&HeaderMap::new());
+    st.cache.insert(key.to_string(), page.clone());
+    let mut res = page.respond(headers);
     *res.status_mut() = StatusCode::NOT_FOUND;
     res
 }
 
 /* ----------------------------- 首页 ----------------------------- */
 
-fn index_page(st: &AppState, data: &SiteData, page: usize, headers: &HeaderMap) -> Response {
+fn index_page(
+    st: &AppState,
+    data: &SiteData,
+    page: usize,
+    headers: &HeaderMap,
+    lang: crate::i18n::Lang,
+) -> Response {
     let per = data.settings.per_page.max(1);
     let total = data.posts.len();
     let total_pages = if total == 0 { 1 } else { total.div_ceil(per) };
+    let en = lang == crate::i18n::Lang::En;
     // 首页第一页是最高频路径，键直接借用常量，省掉一次堆分配
-    let key: std::borrow::Cow<'_, str> = if page == 1 {
-        std::borrow::Cow::Borrowed("index:1")
-    } else {
-        std::borrow::Cow::Owned(format!("index:{page}"))
+    let key: std::borrow::Cow<'_, str> = match (page, en) {
+        (1, false) => std::borrow::Cow::Borrowed("index:1"),
+        (1, true) => std::borrow::Cow::Borrowed("index:1:en"),
+        (n, false) => std::borrow::Cow::Owned(format!("index:{n}")),
+        (n, true) => std::borrow::Cow::Owned(format!("index:{n}:en")),
     };
 
     render::cached(st, key.as_ref(), headers, || {
         let start = (page - 1) * per;
         let end = (start + per).min(total);
-        let cards: Vec<PostCard> = data.posts[start..end].iter().map(|p| to_card(p, data)).collect();
+        let cards: Vec<PostCard> = data.posts[start..end].iter().map(|p| to_card(p, data, lang)).collect();
         let pager = build_pager(page, total_pages, total);
         let html = render::render(
             st,
+            lang,
             "index.html",
             context! {
                 site => &data.settings,
@@ -139,24 +150,42 @@ fn index_page(st: &AppState, data: &SiteData, page: usize, headers: &HeaderMap) 
 pub async fn index(
     State(st): State<AppState>,
     headers: HeaderMap,
-    path_page: Option<Path<usize>>,
+    path_page: Option<Path<String>>,
     Query(q): Query<PageQuery>,
 ) -> Response {
     let data = st.data.load_full();
+    let lang = crate::i18n::from_headers(&headers, &data.settings.language);
     let per = data.settings.per_page.max(1);
     let total = data.posts.len();
     let total_pages = if total == 0 { 1 } else { total.div_ceil(per) };
-    let requested = path_page.map(|p| p.0).or(q.page).unwrap_or(1);
+    // 分页参数按字符串收，自己解析：/page/abc 应该是 404，
+    // 让类型提取器直接回 400 对搜索引擎和用户都不友好
+    let raw = path_page.map(|p| p.0).or(q.page).unwrap_or_else(|| "1".to_string());
+    let requested = match raw.trim().parse::<usize>() {
+        Ok(n) => n,
+        Err(_) => return not_found(&st, &headers, lang),
+    };
     if requested == 0 || requested > total_pages {
-        return not_found(&st);
+        return not_found(&st, &headers, lang);
     }
-    index_page(&st, &data, requested, &headers)
+    index_page(&st, &data, requested, &headers, lang)
 }
 
 /* ----------------------------- 文章 ----------------------------- */
 
-fn post_page(st: &AppState, data: &SiteData, post: &Post, headers: &HeaderMap) -> Response {
-    render::cached(st, &format!("post:{}", post.slug), headers, || {
+fn post_page(
+    st: &AppState,
+    data: &SiteData,
+    post: &Post,
+    headers: &HeaderMap,
+    lang: crate::i18n::Lang,
+) -> Response {
+    let key = if lang == crate::i18n::Lang::En {
+        format!("post:{}:en", post.slug)
+    } else {
+        format!("post:{}", post.slug)
+    };
+    render::cached(st, &key, headers, || {
         let (html, toc) = markdown::render(&post.content);
         let html = media::enhance(&html, &st.media);
         let plain = markdown::plain_text(&post.content);
@@ -189,6 +218,7 @@ fn post_page(st: &AppState, data: &SiteData, post: &Post, headers: &HeaderMap) -
         };
         let html = render::render(
             st,
+            lang,
             "post.html",
             context! {
                 site => &data.settings,
@@ -203,32 +233,37 @@ fn post_page(st: &AppState, data: &SiteData, post: &Post, headers: &HeaderMap) -
 
 pub async fn post_detail(State(st): State<AppState>, headers: HeaderMap, Path(slug): Path<String>) -> Response {
     let data = st.data.load_full();
+    let lang = crate::i18n::from_headers(&headers, &data.settings.language);
     let post = match data.by_slug.get(&slug) {
         Some(p) if p.is_published() && !p.is_page() => p.clone(),
-        _ => return not_found(&st),
+        _ => return not_found(&st, &headers, lang),
     };
     st.views.bump(&post.id);
-    post_page(&st, &data, &post, &headers)
+    post_page(&st, &data, &post, &headers, lang)
 }
 
 /* ----------------------------- 标签 ----------------------------- */
 
 pub async fn tag_detail(State(st): State<AppState>, headers: HeaderMap, Path(slug): Path<String>) -> Response {
     let data = st.data.load_full();
+    let lang = crate::i18n::from_headers(&headers, &data.settings.language);
     let tag = match data.tags.iter().find(|t| t.slug == slug) {
         Some(t) => t.clone(),
-        None => return not_found(&st),
+        None => return not_found(&st, &headers, lang),
     };
     let posts: Vec<PostCard> = data
         .posts
         .iter()
         .filter(|p| p.tags.iter().any(|t| t == &tag.name))
-        .map(|p| to_card(p, &data))
+        .map(|p| to_card(p, &data, lang))
         .collect();
 
-    render::cached(&st, &format!("tag:{slug}"), &headers, || {
+    let en = lang == crate::i18n::Lang::En;
+    let key = if en { format!("tag:{slug}:en") } else { format!("tag:{slug}") };
+    render::cached(&st, &key, &headers, || {
         let html = render::render(
             &st,
+            lang,
             "tag.html",
             context! {
                 site => &data.settings,
@@ -244,9 +279,12 @@ pub async fn tag_detail(State(st): State<AppState>, headers: HeaderMap, Path(slu
 
 pub async fn tags_index(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let data = st.data.load_full();
-    render::cached(&st, "tags", &headers, || {
+    let lang = crate::i18n::from_headers(&headers, &data.settings.language);
+    let key = if lang == crate::i18n::Lang::En { "tags:en" } else { "tags" };
+    render::cached(&st, key, &headers, || {
         let html = render::render(
             &st,
+            lang,
             "tags.html",
             context! { site => &data.settings, tags => &data.tags, total => data.posts.len(), nav => "tags" },
         )?;
@@ -258,20 +296,23 @@ pub async fn tags_index(State(st): State<AppState>, headers: HeaderMap) -> Respo
 
 pub async fn archive(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let data = st.data.load_full();
-    render::cached(&st, "archive", &headers, || {
+    let lang = crate::i18n::from_headers(&headers, &data.settings.language);
+    let key = if lang == crate::i18n::Lang::En { "archive:en" } else { "archive" };
+    render::cached(&st, key, &headers, || {
         let mut years: Vec<ArchiveYear> = Vec::new();
         for post in &data.posts {
             let year = util::year_of(post.sort_ts());
             match years.last_mut() {
                 Some(current) if current.year == year => {
                     current.count += 1;
-                    current.posts.push(to_card(post, &data));
+                    current.posts.push(to_card(post, &data, lang));
                 }
-                _ => years.push(ArchiveYear { year, count: 1, posts: vec![to_card(post, &data)] }),
+                _ => years.push(ArchiveYear { year, count: 1, posts: vec![to_card(post, &data, lang)] }),
             }
         }
         let html = render::render(
             &st,
+            lang,
             "archive.html",
             context! { site => &data.settings, years => years, total => data.posts.len(), nav => "archive" },
         )?;
@@ -281,8 +322,13 @@ pub async fn archive(State(st): State<AppState>, headers: HeaderMap) -> Response
 
 /* ----------------------------- 搜索 ----------------------------- */
 
-pub async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) -> Response {
+pub async fn search(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<SearchQuery>,
+) -> Response {
     let data = st.data.load_full();
+    let lang = crate::i18n::from_headers(&headers, &data.settings.language);
     let raw = q.q.unwrap_or_default();
     // 关键词长度封顶：搜索是对全部正文做子串扫描，
     // 一个 10MB 的 q 参数能让这台 2 核机器直接跪。
@@ -306,7 +352,7 @@ pub async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) ->
                 slug: doc.slug.clone(),
                 title: doc.title.clone(),
                 excerpt: doc.excerpt.clone(),
-                date_text: doc.date_text.clone(),
+                date_text: util::fmt_date(doc.ts, lang),
                 snippet,
             });
             if hits.len() >= 50 {
@@ -317,6 +363,7 @@ pub async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) ->
 
     let html = match render::render(
         &st,
+        lang,
         "search.html",
         context! {
             site => &data.settings,
@@ -364,8 +411,19 @@ fn make_snippet(plain: &str, keyword: &str) -> String {
 
 /* ----------------------------- 独立页面 ----------------------------- */
 
-fn static_page(st: &AppState, data: &SiteData, post: &Post, headers: &HeaderMap) -> Response {
-    render::cached(st, &format!("page:{}", post.slug), headers, || {
+fn static_page(
+    st: &AppState,
+    data: &SiteData,
+    post: &Post,
+    headers: &HeaderMap,
+    lang: crate::i18n::Lang,
+) -> Response {
+    let key = if lang == crate::i18n::Lang::En {
+        format!("page:{}:en", post.slug)
+    } else {
+        format!("page:{}", post.slug)
+    };
+    render::cached(st, &key, headers, || {
         let (html, toc) = markdown::render(&post.content);
         let html = media::enhance(&html, &st.media);
         let plain = markdown::plain_text(&post.content);
@@ -386,6 +444,7 @@ fn static_page(st: &AppState, data: &SiteData, post: &Post, headers: &HeaderMap)
         };
         let html = render::render(
             st,
+            lang,
             "page.html",
             context! { site => &data.settings, post => view, nav => "about" },
         )?;
@@ -395,11 +454,12 @@ fn static_page(st: &AppState, data: &SiteData, post: &Post, headers: &HeaderMap)
 
 pub async fn page_detail(State(st): State<AppState>, headers: HeaderMap, Path(slug): Path<String>) -> Response {
     let data = st.data.load_full();
+    let lang = crate::i18n::from_headers(&headers, &data.settings.language);
     let post = match data.by_slug.get(&slug) {
         Some(p) if p.is_published() && p.is_page() => p.clone(),
-        _ => return not_found(&st),
+        _ => return not_found(&st, &headers, lang),
     };
-    static_page(&st, &data, &post, &headers)
+    static_page(&st, &data, &post, &headers, lang)
 }
 
 /* ----------------------------- 缓存预热 ----------------------------- */
@@ -414,22 +474,68 @@ pub fn prewarm(st: &AppState) {
 
     let per = data.settings.per_page.max(1);
     let total_pages = if data.posts.is_empty() { 1 } else { data.posts.len().div_ceil(per) };
-    for page in 1..=total_pages {
-        index_page(st, &data, page, &headers);
+    // 两种语言各预热一份：读者切换语言时也是缓存命中
+    for lang in [crate::i18n::Lang::Zh, crate::i18n::Lang::En] {
+        for page in 1..=total_pages {
+            index_page(st, &data, page, &headers, lang);
+        }
+        for post in data.posts.iter().take(200) {
+            post_page(st, &data, post, &headers, lang);
+        }
+        for page in data.pages.iter().take(20) {
+            static_page(st, &data, page, &headers, lang);
+        }
+        not_found(st, &headers, lang);
     }
-    for post in data.posts.iter().take(200) {
-        post_page(st, &data, post, &headers);
-    }
-    for page in data.pages.iter().take(20) {
-        static_page(st, &data, page, &headers);
-    }
-    not_found(st);
 
     tracing::info!(
         "缓存预热完成：{} 个页面 / {:.0} ms",
         st.cache.len(),
         started.elapsed().as_secs_f64() * 1000.0
     );
+}
+
+/* ----------------------------- 界面语言 ----------------------------- */
+
+/// 切换界面语言：把选择写进 Cookie，然后回到来源页面。
+/// 只接受站内路径，协议相对地址（`//host`）一律拒绝，避免变成开放重定向。
+///
+/// 光看 `starts_with('/')` 还不够：浏览器会把 `/\evil.com` 和 `\/evil.com`
+/// 都当成 `//evil.com` 解析，反斜杠必须一起排掉。
+fn safe_local_path(raw: &str) -> Option<String> {
+    let rest = raw.split_once("://").map(|(_, tail)| tail).unwrap_or(raw);
+    let idx = rest.find('/')?;
+    let path = &rest[idx..];
+    if !path.starts_with('/') || path.starts_with("//") || path.starts_with("/\\") {
+        return None;
+    }
+    if path.contains('\\') || path.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(path.to_string())
+}
+
+pub async fn set_lang(Path(code): Path<String>, headers: HeaderMap) -> Response {
+    let lang = crate::i18n::Lang::from_code(&code).unwrap_or(crate::i18n::Lang::Zh);
+    let mut target = headers
+        .get(header::REFERER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(safe_local_path)
+        .unwrap_or_else(|| "/".to_string());
+    // 头里放不下的字符不做转义，直接回首页，别让一次跳转变成 500
+    if HeaderValue::from_str(&target).is_err() {
+        target = "/".to_string();
+    }
+    let cookie = format!(
+        "{}={}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly",
+        crate::i18n::COOKIE,
+        lang.code()
+    );
+    let mut res = Redirect::to(&target).into_response();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        res.headers_mut().append(header::SET_COOKIE, value);
+    }
+    res
 }
 
 /* ----------------------------- 订阅与索引 ----------------------------- */
@@ -683,6 +789,14 @@ pub async fn upload_file(State(st): State<AppState>, headers: HeaderMap, Path(pa
         header::CONTENT_TYPE,
         HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
+    // PDF 内联打开等于把同源页面交给一个能跑脚本的文档格式；
+    // 统一按附件下发，要看就在本地阅读器里看。
+    if mime == "application/pdf" {
+        let name = rel.rsplit('/').next().unwrap_or("file.pdf");
+        if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+            h.insert(header::CONTENT_DISPOSITION, value);
+        }
+    }
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if let Ok(value) = HeaderValue::from_str(&len.to_string()) {
         h.insert(header::CONTENT_LENGTH, value);
@@ -788,11 +902,31 @@ pub async fn health(State(st): State<AppState>) -> Response {
     res
 }
 
-pub async fn fallback(State(st): State<AppState>) -> Response {
-    not_found(&st)
+pub async fn fallback(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let lang = crate::i18n::from_headers(&headers, &st.data.load().settings.language);
+    not_found(&st, &headers, lang)
 }
 
 #[allow(dead_code)]
 fn _assert_into_response(marker: impl IntoResponse) -> Response {
     marker.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_local_path;
+
+    #[test]
+    fn lang_switch_only_returns_local_paths() {
+        assert_eq!(safe_local_path("https://blog.example/posts/a?x=1").as_deref(), Some("/posts/a?x=1"));
+        assert_eq!(safe_local_path("http://127.0.0.1:8080/tag/rust").as_deref(), Some("/tag/rust"));
+        assert_eq!(safe_local_path("/archive"), Some("/archive".to_string()));
+        // 开放重定向的几种写法
+        assert_eq!(safe_local_path("https://evil.com"), None);
+        assert_eq!(safe_local_path("//evil.com/x"), None);
+        assert_eq!(safe_local_path("https://evil.com//x"), None);
+        assert_eq!(safe_local_path("/\\evil.com"), None);
+        assert_eq!(safe_local_path("\\\\evil.com"), None);
+        assert_eq!(safe_local_path("/a\r\nSet-Cookie: x=1"), None);
+    }
 }

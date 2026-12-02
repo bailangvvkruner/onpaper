@@ -1,24 +1,24 @@
 {% extends "base.html" %}
 
-{% block title %}标签 · {{ site.title }}{% endblock %}
-{% block description %}按标签浏览全部文章{% endblock %}
+{% block title %}{{ t('tags.title') }} · {{ site.title }}{% endblock %}
+{% block description %}{{ t('tags.desc') }}{% endblock %}
 
 {% block content %}
 <section class="shell page-head">
-  <h1 class="page-title">标签</h1>
-  <p class="page-desc">共 {{ tags | length }} 个标签，{{ total }} 篇文章。</p>
-  <p class="page-hint">字号越大，这个主题下的文章越多。</p>
+  <h1 class="page-title">{{ t('tags.title') }}</h1>
+  <p class="page-desc">{{ tags | length }}{{ t('unit.tags') }} · {{ total }}{{ t('unit.posts') }}</p>
+  <p class="page-hint">{{ t('tags.hint') }}</p>
 </section>
 
 <section class="shell">
   {% if tags %}
   <ul class="tag-cloud">
     {% for tag in tags %}
-    <li><a class="tag-chip" href="/tag/{{ tag.slug }}" style="--tag-size: {{ 14 + ([tag.count, 5] | min) * 2 }}px">{{ tag.name }}<span class="tag-count">{{ tag.count }}</span></a></li>
+    <li><a class="tag-chip tag-s{{ 1 + ([tag.count, 5] | min) }}" href="/tag/{{ tag.slug }}">{{ tag.name }}<span class="tag-count">{{ tag.count }}</span></a></li>
     {% endfor %}
   </ul>
   {% else %}
-  <p class="empty-state">还没有标签。</p>
+  <p class="empty-state">{{ t('tags.empty') }}</p>
   {% endif %}
 </section>
 {% endblock %}

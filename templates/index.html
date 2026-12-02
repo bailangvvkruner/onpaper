@@ -15,9 +15,9 @@
   <div class="listing-toolbar">
     <form class="search-field" action="/search" method="get" role="search">
       <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M16 16l4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/></svg>
-      <input type="search" name="q" placeholder="搜索标题、标签或正文…" aria-label="搜索文章" autocomplete="off">
+      <input type="search" name="q" placeholder="{{ t('search.placeholder') }}" aria-label="{{ t('search.aria') }}" autocomplete="off">
     </form>
-    <p class="listing-count">{{ pager.total }} 篇 · {{ tag_count }} 个标签{% if show_hero %} · 更新于 {{ updated }}{% endif %}</p>
+    <p class="listing-count">{{ pager.total }}{{ t('unit.posts') }} · {{ tag_count }}{{ t('unit.tags') }}{% if show_hero %} · {{ t('home.updated') }} {{ updated }}{% endif %}</p>
   </div>
 
   <div class="post-list">
@@ -27,7 +27,7 @@
         <div class="post-card-meta">
           <time datetime="{{ post.date_iso }}">{{ post.date_text }}</time>
           <span class="dot" aria-hidden="true">·</span>
-          <span>约 {{ post.minutes }} 分钟</span>
+          <span>{{ t('list.about') }}{{ post.minutes }}{{ t('list.minutes') }}</span>
         </div>
         <h2 class="post-card-title">{{ post.title }}</h2>
         <p class="post-card-excerpt">{{ post.excerpt }}</p>
@@ -39,7 +39,7 @@
       {% endif %}
     </article>
   {% endfor %}
-  {% if not posts %}<p class="empty-state">这里还没有文章。</p>{% endif %}
+  {% if not posts %}<p class="empty-state">{{ t('home.empty') }}</p>{% endif %}
   </div>
 
   {% include "partials/pager.html" %}

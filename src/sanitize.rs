@@ -25,12 +25,29 @@ const VOID: &[&str] = &[
 /// 内容需要整段跳过的标签（脚本、样式等）
 const RAW_TEXT: &[&str] = &["script", "style", "textarea", "title", "xmp", "iframe", "noscript"];
 
+/// 即使白名单里没有，也在源头拦掉这些「换个标签就能变成脚本/外链」的属性。
+/// 白名单是主防线，这里是纵深防御：以后往 TAGS 里加标签时不会顺手把洞带进来。
+const DENY_ATTRS: &[&str] = &[
+    "srcdoc",
+    "formaction",
+    "action",
+    "xlink:href",
+    "background",
+    "dynsrc",
+    "lowsrc",
+    "ping",
+    "manifest",
+];
+
 fn tag_allowed(name: &str) -> bool {
     TAGS.contains(&name)
 }
 
 fn attr_allowed(tag: &str, attr: &str) -> bool {
     if attr.is_empty() {
+        return false;
+    }
+    if DENY_ATTRS.contains(&attr) {
         return false;
     }
     // 事件处理器一律拒绝
@@ -215,6 +232,19 @@ fn url_allowed(tag: &str, attr: &str, value: &str) -> bool {
     true
 }
 
+/// `srcset` 是逗号分隔的候选列表（`a.png 1x, b.png 2x`），
+/// 只校验整串开头的协议会被第二个候选绕过，这里逐个候选校。
+fn srcset_allowed(tag: &str, value: &str) -> bool {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|candidate| !candidate.is_empty())
+        .all(|candidate| {
+            let url = candidate.split_whitespace().next().unwrap_or("");
+            url_allowed(tag, "src", url)
+        })
+}
+
 fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut quote = 0u8;
     let mut j = start;
@@ -319,11 +349,40 @@ fn escape_attr(value: &str) -> String {
 }
 
 fn emit(name: &str, attrs: &[Attr]) -> String {
+    // target 关键字大小写不敏感，`_BLANK` 一样会开新窗口
+    let has_blank_target = attrs.iter().any(|a| {
+        a.name == "target"
+            && a.value
+                .as_deref()
+                .map(|v| v.trim().eq_ignore_ascii_case("_blank"))
+                .unwrap_or(false)
+    });
+    // 新窗口时自己接管 rel：保留用户写的 nofollow/ugc，但 noopener/noreferrer
+    // 必须由我们补上，且只能出现一次——重复 rel 里浏览器只认第一个，
+    // 用户先写 rel="opener" 就能把防护顶掉。
+    let user_rel = attrs
+        .iter()
+        .find(|a| a.name == "rel")
+        .and_then(|a| a.value.as_deref())
+        .map(|v| {
+            v.split_whitespace()
+                .filter(|token| {
+                    !token.eq_ignore_ascii_case("noopener")
+                        && !token.eq_ignore_ascii_case("noreferrer")
+                        && !token.eq_ignore_ascii_case("opener")
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+
     let mut out = String::with_capacity(32);
     out.push('<');
     out.push_str(name);
-    let mut has_blank_target = false;
     for attr in attrs {
+        if attr.name == "rel" && has_blank_target {
+            continue;
+        }
         out.push(' ');
         out.push_str(&attr.name);
         if let Some(value) = &attr.value {
@@ -331,13 +390,15 @@ fn emit(name: &str, attrs: &[Attr]) -> String {
             out.push_str(&escape_attr(value));
             out.push('"');
         }
-        if attr.name == "target" && attr.value.as_deref() == Some("_blank") {
-            has_blank_target = true;
-        }
     }
     if has_blank_target {
-        // 反向标签劫持防护
-        out.push_str(" rel=\"noopener noreferrer\"");
+        if user_rel.is_empty() {
+            out.push_str(" rel=\"noopener noreferrer\"");
+        } else {
+            out.push_str(" rel=\"");
+            out.push_str(&escape_attr(&user_rel));
+            out.push_str(" noopener noreferrer\"");
+        }
     }
     if VOID.contains(&name) {
         out.push_str(" />");
@@ -437,6 +498,9 @@ pub fn sanitize(input: &str) -> String {
             .filter(|attr| attr_allowed(&name, &attr.name))
             .filter(|attr| match &attr.value {
                 Some(v) => {
+                    if attr.name == "srcset" {
+                        return srcset_allowed(&name, v);
+                    }
                     let is_url = matches!(
                         attr.name.as_str(),
                         "href" | "src" | "poster" | "srcset" | "cite" | "data" | "action"
@@ -525,6 +589,45 @@ mod tests {
             "<a href=\"&#x110000;x\">x</a>", "<a href=\"&colon\">x</a>",
         ] {
             let _ = sanitize(payload);
+        }
+    }
+
+    #[test]
+    fn blank_target_keeps_a_single_rel() {
+        // 用户先写 rel="opener" 不能顶掉我们补的 noopener
+        let out = sanitize(r#"<a href="/x" target="_blank" rel="opener">x</a>"#);
+        assert_eq!(out.matches("rel=").count(), 1, "rel 只能出现一次: {out}");
+        assert!(out.contains("noopener"), "{out}");
+        assert!(!out.contains("opener\""), "opener 必须被剔除: {out}");
+
+        // 大小写变体同样是开新窗口
+        let out = sanitize(r#"<a href="/x" target="_BLANK">x</a>"#);
+        assert!(out.contains("rel=\"noopener noreferrer\""), "{out}");
+
+        // 用户自己的 nofollow 保留
+        let out = sanitize(r#"<a href="/x" target="_blank" rel="nofollow">x</a>"#);
+        assert!(out.contains("nofollow") && out.contains("noopener"), "{out}");
+    }
+
+    #[test]
+    fn srcset_is_checked_candidate_by_candidate() {
+        let out = sanitize(r#"<img src="/a.png" srcset="/a.png 1x, javascript:alert(1) 2x">"#);
+        assert!(!out.contains("javascript"), "第二个候选绕过了: {out}");
+        let out = sanitize(r#"<img src="/a.png" srcset="/a.png 1x, /b.png 2x">"#);
+        assert!(out.contains("srcset"), "正常 srcset 应保留: {out}");
+    }
+
+    #[test]
+    fn dangerous_attributes_stay_out() {
+        for payload in [
+            r#"<a href="/x" formaction="javascript:alert(1)">x</a>"#,
+            r#"<img src="/a.png" dynsrc="javascript:alert(1)">"#,
+            r#"<a href="/x" ping="https://evil.com/track">x</a>"#,
+        ] {
+            let out = sanitize(payload);
+            assert!(!out.contains("formaction"), "{out}");
+            assert!(!out.contains("dynsrc"), "{out}");
+            assert!(!out.contains("ping="), "{out}");
         }
     }
 }

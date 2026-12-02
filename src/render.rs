@@ -137,6 +137,8 @@ impl BuildHasher for FastHash {
 
 pub struct CachedPage {
     pub etag: String,
+    /// ETag 的头部形态只解析一次：命中路径上不再走一遍字符串校验
+    etag_value: HeaderValue,
     pub modified: i64,
     identity: Bytes,
     br: Bytes,
@@ -166,8 +168,11 @@ impl CachedPage {
         } else {
             (identity.clone(), identity.clone())
         };
+        let etag = etag_of(&identity);
         Self {
-            etag: etag_of(&identity),
+            etag_value: HeaderValue::from_str(&etag)
+                .unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
+            etag,
             modified,
             identity,
             br,
@@ -188,10 +193,10 @@ impl CachedPage {
             if clean == self.etag {
                 let mut res = Response::new(Body::empty());
                 *res.status_mut() = StatusCode::NOT_MODIFIED;
-                res.headers_mut()
-                    .insert(header::ETAG, HeaderValue::from_str(&self.etag).unwrap());
-                res.headers_mut()
-                    .insert(header::CACHE_CONTROL, HeaderValue::from_static(self.cache_control));
+                let h = res.headers_mut();
+                h.reserve(2);
+                h.insert(header::ETAG, self.etag_value.clone());
+                h.insert(header::CACHE_CONTROL, HeaderValue::from_static(self.cache_control));
                 return res;
             }
         }
@@ -206,8 +211,10 @@ impl CachedPage {
         let mut res = Response::new(Body::from(body));
         *res.status_mut() = status;
         let h = res.headers_mut();
+        // 五个头一次分配到位，省掉 HeaderMap 的两次扩容
+        h.reserve(5);
         h.insert(header::CONTENT_TYPE, HeaderValue::from_static(self.content_type));
-        h.insert(header::ETAG, HeaderValue::from_str(&self.etag).unwrap());
+        h.insert(header::ETAG, self.etag_value.clone());
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static(self.cache_control));
         h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
         if encoding != "identity" {
@@ -281,6 +288,8 @@ impl PageCache {
 pub struct Asset {
     pub mime: String,
     pub etag: String,
+    etag_value: HeaderValue,
+    mime_value: HeaderValue,
     identity: Bytes,
     br: Bytes,
     gzip: Bytes,
@@ -297,7 +306,20 @@ impl Asset {
         } else {
             (identity.clone(), identity.clone())
         };
-        Self { mime, etag: etag_of(&identity), identity, br, gzip, compressed }
+        let etag = etag_of(&identity);
+        Self {
+            etag_value: HeaderValue::from_str(&etag)
+                .unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
+            mime_value: HeaderValue::from_str(&mime).unwrap_or_else(|_| {
+                HeaderValue::from_static("application/octet-stream")
+            }),
+            etag,
+            mime,
+            identity,
+            br,
+            gzip,
+            compressed,
+        }
     }
 
     pub fn respond(&self, headers: &HeaderMap, immutable: bool) -> Response {
@@ -305,8 +327,10 @@ impl Asset {
             if inm.trim().trim_start_matches("W/") == self.etag {
                 let mut res = Response::new(Body::empty());
                 *res.status_mut() = StatusCode::NOT_MODIFIED;
-                res.headers_mut().insert(header::ETAG, HeaderValue::from_str(&self.etag).unwrap());
-                res.headers_mut().insert(
+                let h = res.headers_mut();
+                h.reserve(2);
+                h.insert(header::ETAG, self.etag_value.clone());
+                h.insert(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static(if immutable { "public, max-age=31536000, immutable" } else { "public, max-age=3600" }),
                 );
@@ -321,11 +345,9 @@ impl Asset {
         };
         let mut res = Response::new(Body::from(body));
         let h = res.headers_mut();
-        h.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_str(&self.mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
-        );
-        h.insert(header::ETAG, HeaderValue::from_str(&self.etag).unwrap());
+        h.reserve(5);
+        h.insert(header::CONTENT_TYPE, self.mime_value.clone());
+        h.insert(header::ETAG, self.etag_value.clone());
         h.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static(if immutable { "public, max-age=31536000, immutable" } else { "public, max-age=3600" }),
@@ -383,7 +405,30 @@ fn collect_assets(root: &Path, dir: &Path, map: &mut HashMap<String, Asset>) -> 
 
 /* ---------------------------- 模板 ---------------------------- */
 
-pub fn templates(dir: &PathBuf) -> Result<Environment<'static>> {
+/// 一门语言一套模板环境：`t` 在环境里绑定到那门语言，
+/// 模板不必在每个调用点传语言，渲染时按请求选环境即可。
+pub struct Envs {
+    zh: Environment<'static>,
+    en: Environment<'static>,
+}
+
+impl Envs {
+    pub fn of(&self, lang: crate::i18n::Lang) -> &Environment<'static> {
+        match lang {
+            crate::i18n::Lang::Zh => &self.zh,
+            crate::i18n::Lang::En => &self.en,
+        }
+    }
+}
+
+pub fn templates(dir: &PathBuf) -> Result<Envs> {
+    Ok(Envs {
+        zh: build_env(dir, crate::i18n::Lang::Zh)?,
+        en: build_env(dir, crate::i18n::Lang::En)?,
+    })
+}
+
+fn build_env(dir: &PathBuf, lang: crate::i18n::Lang) -> Result<Environment<'static>> {
     let mut env = Environment::new();
     let root = dir.clone();
     env.set_loader(move |name: &str| {
@@ -407,6 +452,19 @@ pub fn templates(dir: &PathBuf) -> Result<Environment<'static>> {
     env.set_undefined_behavior(UndefinedBehavior::Lenient);
     env.set_trim_blocks(true);
     env.set_lstrip_blocks(true);
+    env.add_function("t", move |key: String| -> &'static str {
+        crate::i18n::t(lang, &key)
+    });
+    env.add_global("lang", lang.code());
+    env.add_global("lang_short", lang.short());
+    env.add_global("lang_next", match lang {
+        crate::i18n::Lang::Zh => "en",
+        crate::i18n::Lang::En => "zh-CN",
+    });
+    env.add_global("lang_next_label", match lang {
+        crate::i18n::Lang::Zh => "EN",
+        crate::i18n::Lang::En => "中文",
+    });
     env.add_filter("striptags", |value: String| -> String {
         strip_tags(&value)
     });
@@ -458,9 +516,15 @@ pub fn strip_tags(input: &str) -> String {
     out.trim().to_string()
 }
 
-pub fn render(st: &AppState, name: &str, ctx: minijinja::Value) -> Result<String> {
+pub fn render(
+    st: &AppState,
+    lang: crate::i18n::Lang,
+    name: &str,
+    ctx: minijinja::Value,
+) -> Result<String> {
     let template = st
         .env
+        .of(lang)
         .get_template(name)
         .map_err(|e| anyhow!("模板 {name} 加载失败: {e}"))?;
     template

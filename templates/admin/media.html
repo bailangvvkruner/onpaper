@@ -1,21 +1,21 @@
 {% extends "admin/layout.html" %}
 
-{% block title %}媒体{% endblock %}
-{% block heading %}媒体{% endblock %}
+{% block title %}{{ t('admin.media.title') }}{% endblock %}
+{% block heading %}{{ t('admin.media.title') }}{% endblock %}
 
 {% block actions %}
 <label class="btn">
-  上传文件
+  {{ t('admin.upload') }}
   <input type="file" accept="image/*,video/*,audio/*,.pdf,.zip" multiple hidden id="media-upload">
 </label>
-<a class="btn btn-ghost" href="/admin/posts/new">写文章</a>
+<a class="btn btn-ghost" href="/admin/posts/new">{{ t('admin.write_post') }}</a>
 {% endblock %}
 
 {% block content %}
 <div class="media-stats">
-  <span>共 {{ stats.count }} 个文件</span>
-  <span>占用 {{ stats.size }}</span>
-  <span>图片 {{ stats.images }} 张 · {{ stats.image_size }}</span>
+  <span>{{ stats.count }}{{ t('admin.unit.files') }}</span>
+  <span>{{ t('admin.media.usage') }} {{ stats.size }}</span>
+  <span>{{ t('admin.media.image') }} {{ stats.images }}{{ t('admin.unit.images') }} · {{ stats.image_size }}</span>
 </div>
 
 {% if items %}
@@ -32,7 +32,7 @@
       {% else %}
       <span class="media-kind">{{ item.mime }}</span>
       {% endif %}
-      {% if item.kind != "file" %}<span class="media-kind">{% if item.kind == "video" %}视频{% else %}图片{% endif %}</span>{% endif %}
+      {% if item.kind != "file" %}<span class="media-kind">{% if item.kind == "video" %}{{ t('admin.media.video') }}{% else %}{{ t('admin.media.image') }}{% endif %}</span>{% endif %}
     </div>
     <div class="media-body">
       <span class="media-name" title="{{ item.path }}">{{ item.name }}</span>
@@ -41,15 +41,15 @@
       </div>
       <div class="media-meta">
         <span>{{ item.date }}</span>
-        <span>{% if item.refs > 0 %}{{ item.refs }} 处引用{% else %}未使用{% endif %}</span>
+        <span>{% if item.refs > 0 %}{{ item.refs }}{{ t('admin.unit.refs') }}{% else %}{{ t('admin.media.unused') }}{% endif %}</span>
       </div>
       <div class="media-actions">
-        <button type="button" class="link-btn" data-copy="{{ item.url }}">复制链接</button>
-        <a class="link-btn" href="{{ item.url }}" target="_blank" rel="noopener">打开</a>
-        <form method="post" action="/admin/media/delete" class="inline-form" data-confirm="删除后引用它的文章会显示裂图，确定删除 {{ item.name }}？">
+        <button type="button" class="link-btn" data-copy="{{ item.url }}">{{ t('admin.copy_link') }}</button>
+        <a class="link-btn" href="{{ item.url }}" target="_blank" rel="noopener">{{ t('admin.open') }}</a>
+        <form method="post" action="/admin/media/delete" class="inline-form" data-confirm="{{ t('admin.media.delete_pre') }}{{ item.name }}{{ t('admin.media.delete_post') }}">
           <input type="hidden" name="_csrf" value="{{ csrf }}">
           <input type="hidden" name="path" value="{{ item.path }}">
-          <button class="link-btn danger" type="submit">删除</button>
+          <button class="link-btn danger" type="submit">{{ t('admin.delete') }}</button>
         </form>
       </div>
     </div>
@@ -57,6 +57,6 @@
   {% endfor %}
 </div>
 {% else %}
-<p class="empty-state">还没有上传过文件。写文章时把图片或视频拖进正文即可。</p>
+<p class="empty-state">{{ t('admin.media.empty') }}</p>
 {% endif %}
 {% endblock %}

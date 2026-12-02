@@ -1,25 +1,25 @@
 {% extends "admin/layout.html" %}
 
-{% block title %}概览{% endblock %}
-{% block heading %}概览{% endblock %}
+{% block title %}{{ t('admin.overview') }}{% endblock %}
+{% block heading %}{{ t('admin.overview') }}{% endblock %}
 
 {% block actions %}
-<a class="btn btn-ghost" href="/admin/backup">备份</a>
-<a class="btn" href="/admin/posts/new">写新文章</a>
+<a class="btn btn-ghost" href="/admin/backup">{{ t('admin.nav.backup') }}</a>
+<a class="btn" href="/admin/posts/new">{{ t('admin.new_post') }}</a>
 {% endblock %}
 
 {% block content %}
 <div class="stat-grid">
-  <div class="stat-card"><span class="stat-label">已发布</span><strong class="stat-value">{{ stats.posts }}</strong></div>
-  <div class="stat-card"><span class="stat-label">草稿</span><strong class="stat-value">{{ stats.drafts }}</strong></div>
-  <div class="stat-card"><span class="stat-label">独立页面</span><strong class="stat-value">{{ stats.pages }}</strong></div>
-  <div class="stat-card"><span class="stat-label">标签</span><strong class="stat-value">{{ stats.tags }}</strong></div>
-  <div class="stat-card"><span class="stat-label">媒体文件</span><strong class="stat-value">{{ stats.media_count }}</strong></div>
+  <div class="stat-card"><span class="stat-label">{{ t('admin.stat.published') }}</span><strong class="stat-value">{{ stats.posts }}</strong></div>
+  <div class="stat-card"><span class="stat-label">{{ t('admin.stat.drafts') }}</span><strong class="stat-value">{{ stats.drafts }}</strong></div>
+  <div class="stat-card"><span class="stat-label">{{ t('admin.stat.pages') }}</span><strong class="stat-value">{{ stats.pages }}</strong></div>
+  <div class="stat-card"><span class="stat-label">{{ t('admin.stat.tags') }}</span><strong class="stat-value">{{ stats.tags }}</strong></div>
+  <div class="stat-card"><span class="stat-label">{{ t('admin.stat.media') }}</span><strong class="stat-value">{{ stats.media_count }}</strong></div>
 </div>
 
 <div class="panel-grid dashboard-grid">
   <section class="panel panel-wide">
-    <h2 class="panel-title">最近文章</h2>
+    <h2 class="panel-title">{{ t('admin.recent') }}</h2>
     <ul class="mini-list">
       {% for post in recent %}
       <li>
@@ -27,37 +27,37 @@
         <span class="mini-meta">{{ post.date_iso }}</span>
       </li>
       {% endfor %}
-      {% if not recent %}<li class="mini-empty">还没有文章</li>{% endif %}
+      {% if not recent %}<li class="mini-empty">{{ t('admin.empty_posts') }}</li>{% endif %}
     </ul>
   </section>
 
   <section class="panel">
-    <h2 class="panel-title">本次运行热门</h2>
+    <h2 class="panel-title">{{ t('admin.hot') }}</h2>
     <ul class="mini-list">
       {% for item in top %}
       <li>
         <a href="/post/{{ item.slug }}" target="_blank" rel="noopener">{{ item.title }}</a>
-        <span class="mini-meta">{{ item.count }} 次</span>
+        <span class="mini-meta">{{ item.count }}{{ t('admin.views_unit') }}</span>
       </li>
       {% endfor %}
-      {% if not top %}<li class="mini-empty">暂无访问记录</li>{% endif %}
+      {% if not top %}<li class="mini-empty">{{ t('admin.no_views') }}</li>{% endif %}
     </ul>
   </section>
 
   <section class="panel panel-full">
-    <h2 class="panel-title">缓存与运行</h2>
+    <h2 class="panel-title">{{ t('admin.cache_runtime') }}</h2>
     <dl class="kv">
-      <div class="kv-row"><dt>页面缓存</dt><dd>{{ stats.cached }} 条</dd></div>
-      <div class="kv-row"><dt>命中 / 未命中</dt><dd>{{ stats.hits }} / {{ stats.misses }}</dd></div>
-      <div class="kv-row"><dt>命中率</dt><dd>{{ stats.hit_rate }}%</dd></div>
-      <div class="kv-row"><dt>运行时长</dt><dd>{{ stats.uptime }}</dd></div>
-      <div class="kv-row"><dt>本次浏览</dt><dd>{{ stats.views }}</dd></div>
-      <div class="kv-row"><dt>数据库</dt><dd>{{ stats.db_size }}</dd></div>
-      <div class="kv-row"><dt>媒体占用</dt><dd>{{ stats.media_size }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.cache_entries') }}</dt><dd>{{ stats.cached }}{{ t('admin.entries_unit') }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.hit_miss') }}</dt><dd>{{ stats.hits }} / {{ stats.misses }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.hit_rate') }}</dt><dd>{{ stats.hit_rate }}%</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.uptime') }}</dt><dd>{{ stats.uptime }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.views_run') }}</dt><dd>{{ stats.views }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.db') }}</dt><dd>{{ stats.db_size }}</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.media_size') }}</dt><dd>{{ stats.media_size }}</dd></div>
     </dl>
     <form method="post" action="/admin/cache/clear" class="panel-form">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <button class="btn btn-ghost btn-sm" type="submit">清空页面缓存</button>
+      <button class="btn btn-ghost btn-sm" type="submit">{{ t('admin.clear_cache') }}</button>
     </form>
   </section>
 </div>
