@@ -151,7 +151,7 @@ cargo build --release
 
 ### 6.1 Docker（推荐）
 
-多阶段构建：`rust:1.100-slim-bookworm` 编译，`debian:bookworm-slim` 运行，最终镜像约 90 MB。容器以 UID `10001` 非 root 运行，带 `HEALTHCHECK`。
+多阶段构建：`rust:1.100-slim-bookworm` 编译，`debian:bookworm-slim` 运行。程序本体只有 5.6 MB，其余基本是 debian-slim 基础层。容器以 UID `10001` 非 root 运行，带 `HEALTHCHECK`。
 
 ```bash
 docker compose up -d --build     # 首次启动
