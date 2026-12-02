@@ -84,34 +84,40 @@ def main():
     else:
         print("工作区无改动，仍按远端 parent 创建一个空提交的 tree（仅打 tag 时用）")
 
-    # 2. 远端当前状态
+    # 2. 远端状态 + 远端完整文件表
     parent = api("GET", f"/repos/{OWNER}/{REPO}/git/ref/heads/{BRANCH}")["object"]["sha"]
     parent_info = api("GET", f"/repos/{OWNER}/{REPO}/git/commits/{parent}")
     parent_tree = parent_info["tree"]["sha"]
+    remote_tree = api("GET", f"/repos/{OWNER}/{REPO}/git/trees/{parent_tree}?recursive=1")
+    remote_files = {x["path"]: (x["mode"], x["sha"])
+                    for x in remote_tree["tree"] if x["type"] == "blob"}
     print(f"parent      = {parent}")
     print(f"parent tree = {parent_tree}")
 
-    # 3. 变更文件 → blobs
-    diff = git("diff", "--name-status", "HEAD^", "HEAD").stdout.strip().splitlines()
-    entries = []
-    for line in diff:
-        parts = line.split("\t")
-        status_code, paths = parts[0], parts[1:]
-        if status_code.startswith(("R", "C")):
-            entries.append({"path": paths[0], "sha": None})
-            path = paths[1]
-        else:
-            path = paths[-1]
-        if status_code.startswith("D"):
-            entries.append({"path": path, "sha": None})
-            continue
-        mode = git("ls-tree", "HEAD", "--", path).stdout.split()[0]
-        with open(path, "rb") as f:
-            content = base64.b64encode(f.read()).decode("ascii")
+    # 3. 本地索引（git 对象库里的规范化内容）与远端逐文件比对。
+    #    关键：不要读工作区文件——Windows 上 core.autocrlf 会让它们带 CRLF，
+    #    原样上传后 Linux 上的 .sh 会报 $'\r'。索引里的 blob 才是 LF 正规内容。
+    local_files = {}
+    for line in git("ls-files", "-s").stdout.strip().splitlines():
+        meta, path = line.split("\t", 1)
+        mode, sha, _ = meta.split()
+        local_files[path] = (mode, sha)
+
+    to_upload = {p: v for p, v in local_files.items() if remote_files.get(p) != v}
+    to_delete = [p for p in remote_files if p not in local_files]
+    print(f"local={len(local_files)} remote={len(remote_files)} "
+          f"上传={len(to_upload)} 删除={len(to_delete)}")
+
+    entries = [{"path": p, "sha": None} for p in to_delete]
+    for path, (mode, sha) in to_upload.items():
+        raw = subprocess.run(["git", "cat-file", "blob", sha],
+                             capture_output=True, check=True).stdout
         blob = api("POST", f"/repos/{OWNER}/{REPO}/git/blobs",
-                   {"content": content, "encoding": "base64"})
-        entries.append({"path": path, "mode": mode, "type": "blob", "sha": blob["sha"]})
-        print(f"  {status_code} {mode} {path}")
+                   {"content": base64.b64encode(raw).decode("ascii"), "encoding": "base64"})
+        if blob["sha"] != sha:
+            sys.exit(f"内容校验失败: {path} 上传后 sha 与本地索引不一致")
+        entries.append({"path": path, "mode": mode, "type": "blob", "sha": sha})
+        print(f"  {mode} {path}")
 
     # 4. tree → commit → ref
     tree = api("POST", f"/repos/{OWNER}/{REPO}/git/trees",
