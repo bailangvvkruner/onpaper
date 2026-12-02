@@ -110,25 +110,32 @@ pub fn not_found(st: &AppState, headers: &HeaderMap, lang: crate::i18n::Lang) ->
 
 /* ----------------------------- 首页 ----------------------------- */
 
-fn index_page(
-    st: &AppState,
-    data: &SiteData,
+/// 首页的「缓存键 + 构建闭包」。
+///
+/// 抽出来是为了让两条路径复用同一份渲染逻辑：访客请求走异步
+/// singleflight（等锁不占 worker），启动/改稿预热走同步无锁入口
+/// （`prewarm` 在 `spawn_blocking` 里单线程跑，本来就没有并发）。
+#[inline]
+fn index_spec<'a>(
+    st: &'a AppState,
+    data: &'a SiteData,
     page: usize,
-    headers: &HeaderMap,
     lang: crate::i18n::Lang,
-) -> Response {
-    let per = data.settings.per_page.max(1);
-    let total = data.posts.len();
-    let total_pages = if total == 0 { 1 } else { total.div_ceil(per) };
+) -> (
+    std::borrow::Cow<'static, str>,
+    impl FnOnce() -> anyhow::Result<(String, i64, &'static str)> + 'a,
+) {
     // 缓存键必须带语言。以前只有「en / 非 en」两档，八种语言一上来，
     // 日语访客会命中中文那份缓存 —— 页面语言是 zh-CN，日期也是中文格式。
     // 中文第一页仍然借用常量键，省掉一次堆分配。
-    let key: std::borrow::Cow<'_, str> = match (page, lang) {
+    let key: std::borrow::Cow<'static, str> = match (page, lang) {
         (1, crate::i18n::Lang::Zh) => std::borrow::Cow::Borrowed("index:1"),
         (n, l) => std::borrow::Cow::Owned(format!("index:{n}:{}", l.code())),
     };
-
-    render::cached(st, key.as_ref(), headers, || {
+    let build = move || {
+        let per = data.settings.per_page.max(1);
+        let total = data.posts.len();
+        let total_pages = if total == 0 { 1 } else { total.div_ceil(per) };
         let start = (page - 1) * per;
         let end = (start + per).min(total);
         let cards: Vec<PostCard> = data.posts[start..end].iter().map(|p| to_card(p, data, lang)).collect();
@@ -148,7 +155,8 @@ fn index_page(
             },
         )?;
         Ok((html, last_modified(data), "public, max-age=60, stale-while-revalidate=600"))
-    })
+    };
+    (key, build)
 }
 
 pub async fn index(
@@ -172,24 +180,25 @@ pub async fn index(
     if requested == 0 || requested > total_pages {
         return not_found(&st, &headers, lang);
     }
-    index_page(&st, &data, requested, &headers, lang)
+    let (key, build) = index_spec(&st, &data, requested, lang);
+    render::cached(&st, key.as_ref(), &headers, build)
 }
 
 /* ----------------------------- 文章 ----------------------------- */
 
-fn post_page(
-    st: &AppState,
-    data: &SiteData,
-    post: &Post,
-    headers: &HeaderMap,
+#[inline]
+fn post_spec<'a>(
+    st: &'a AppState,
+    data: &'a SiteData,
+    post: &'a Post,
     lang: crate::i18n::Lang,
-) -> Response {
+) -> (String, impl FnOnce() -> anyhow::Result<(String, i64, &'static str)> + 'a) {
     let key = if lang == crate::i18n::Lang::Zh {
         format!("post:{}", post.slug)
     } else {
         format!("post:{}:{}", post.slug, lang.code())
     };
-    render::cached(st, &key, headers, || {
+    let build = move || {
         let (html, toc) = markdown::render(&post.content);
         let html = media::enhance(&html, &st.media);
         let plain = markdown::plain_text(&post.content);
@@ -232,7 +241,8 @@ fn post_page(
             },
         )?;
         Ok((html, post.updated_at, "public, max-age=60, stale-while-revalidate=600"))
-    })
+    };
+    (key, build)
 }
 
 pub async fn post_detail(State(st): State<AppState>, headers: HeaderMap, Path(slug): Path<String>) -> Response {
@@ -245,7 +255,8 @@ pub async fn post_detail(State(st): State<AppState>, headers: HeaderMap, Path(sl
         _ => return not_found(&st, &headers, lang),
     };
     st.views.bump(&post.id);
-    post_page(&st, &data, post, &headers, lang)
+    let (key, build) = post_spec(&st, &data, post, lang);
+    render::cached(&st, &key, &headers, build)
 }
 
 /// 单篇的实时浏览量。
@@ -461,19 +472,19 @@ fn make_snippet(plain: &str, keyword: &str) -> String {
 
 /* ----------------------------- 独立页面 ----------------------------- */
 
-fn static_page(
-    st: &AppState,
-    data: &SiteData,
-    post: &Post,
-    headers: &HeaderMap,
+#[inline]
+fn static_spec<'a>(
+    st: &'a AppState,
+    data: &'a SiteData,
+    post: &'a Post,
     lang: crate::i18n::Lang,
-) -> Response {
+) -> (String, impl FnOnce() -> anyhow::Result<(String, i64, &'static str)> + 'a) {
     let key = if lang == crate::i18n::Lang::Zh {
         format!("page:{}", post.slug)
     } else {
         format!("page:{}:{}", post.slug, lang.code())
     };
-    render::cached(st, &key, headers, || {
+    let build = move || {
         let (html, toc) = markdown::render(&post.content);
         let html = media::enhance(&html, &st.media);
         let plain = markdown::plain_text(&post.content);
@@ -499,7 +510,8 @@ fn static_page(
             context! { site => &data.settings, post => view, nav => "about" },
         )?;
         Ok((html, post.updated_at, "public, max-age=300, stale-while-revalidate=3600"))
-    })
+    };
+    (key, build)
 }
 
 pub async fn page_detail(State(st): State<AppState>, headers: HeaderMap, Path(slug): Path<String>) -> Response {
@@ -509,7 +521,8 @@ pub async fn page_detail(State(st): State<AppState>, headers: HeaderMap, Path(sl
         Some(p) if p.is_published() && p.is_page() => p,
         _ => return not_found(&st, &headers, lang),
     };
-    static_page(&st, &data, post, &headers, lang)
+    let (key, build) = static_spec(&st, &data, post, lang);
+    render::cached(&st, &key, &headers, build)
 }
 
 /* ----------------------------- 缓存预热 ----------------------------- */
@@ -533,13 +546,16 @@ pub fn prewarm(st: &AppState) {
     }
     for lang in langs {
         for page in 1..=total_pages {
-            index_page(st, &data, page, &headers, lang);
+            let (key, build) = index_spec(st, &data, page, lang);
+            render::cache_sync(&st.cache, key.as_ref(), build);
         }
         for post in data.posts.iter().take(200) {
-            post_page(st, &data, post, &headers, lang);
+            let (key, build) = post_spec(st, &data, post, lang);
+            render::cache_sync(&st.cache, &key, build);
         }
         for page in data.pages.iter().take(20) {
-            static_page(st, &data, page, &headers, lang);
+            let (key, build) = static_spec(st, &data, page, lang);
+            render::cache_sync(&st.cache, &key, build);
         }
         not_found(st, &headers, lang);
     }

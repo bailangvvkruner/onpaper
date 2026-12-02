@@ -34,7 +34,12 @@
   </div>
   <div class="admin-side-foot">
     <span class="admin-user">{{ user }}</span>
-    <a class="link-btn" href="/lang/{{ lang_next }}" title="{{ t('lang.switch') }}">{{ lang_next_label }}</a>
+    <details class="admin-lang">
+      <summary class="link-btn" title="{{ t('lang.switch') }}" aria-label="{{ t('lang.switch') }}">{{ lang_short }}</summary>
+      <ul class="admin-lang-list">
+        {% for l in langs %}<li><a href="/lang/{{ l.code }}" hreflang="{{ l.code }}" lang="{{ l.code }}"{% if l.active %} aria-current="true"{% endif %}>{{ l.label }}</a></li>{% endfor %}
+      </ul>
+    </details>
     <form method="post" action="/admin/logout">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
       <button class="link-btn" type="submit">{{ t('admin.logout') }}</button>

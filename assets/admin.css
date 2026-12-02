@@ -162,6 +162,54 @@
   color: #f0776a;
 }
 
+/* 后台语言下拉：与前台菜单同构，八门语言任选。
+   旧实现用 lang_next / lang_next_label（改八语言时删掉了），
+   Lenient 模式下渲染成 /lang/，点击必然 404。 */
+.admin-lang {
+  position: relative;
+}
+
+.admin-lang > summary {
+  list-style: none;
+  white-space: nowrap;
+}
+
+.admin-lang > summary::-webkit-details-marker {
+  display: none;
+}
+
+.admin-lang-list {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 60;
+  min-width: 152px;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-lg);
+  background: var(--glass);
+  box-shadow: var(--shadow-md), var(--glass-sheen);
+}
+
+.admin-lang-list li a {
+  display: block;
+  padding: 7px 10px;
+  border-radius: 7px;
+  color: var(--ink-2);
+  font-size: 0.8rem;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background 0.18s, color 0.18s;
+}
+
+.admin-lang-list li a:hover,
+.admin-lang-list li a[aria-current="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
 /* ---------------------------- 主区域 ---------------------------- */
 
 .admin-main {

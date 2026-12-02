@@ -33,5 +33,5 @@ measure() { # $1=label $2=bin $3=cwd $4=data
 }
 
 echo "内存对比 · 20s 首页 + 10s 文章页 · c100 t2"
-measure new "$NEW" /root/onpaper /root/mem-new-data
-measure old "$OLD" /root/before /root/mem-old-data
+measure new "$NEW" "${NEW_CWD:-/root/onpaper}" /root/mem-new-data
+measure old "$OLD" "${OLD_CWD:-/root/before}" /root/mem-old-data

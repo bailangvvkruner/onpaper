@@ -101,6 +101,8 @@ impl AppState {
             Ok(data) => {
                 self.data.store(Arc::new(data));
                 self.cache.clear();
+                // 搜索页是独立的有界 LRU，改稿后不清就会一直吐旧结果到重启。
+                self.search.clear();
                 // 预热本来就在 blocking 线程里，直接跑，不再多套一层
                 web::prewarm(self);
             }

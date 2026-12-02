@@ -33,8 +33,8 @@ one() { # $1=binary $2=cwd
 systemctl stop onpaper >/dev/null 2>&1
 echo "路径 $URL · 单连接 c=1 · 3 次 5s 取最好"
 for i in 1 2 3; do
-  n=$(one "$NEW" /root/onpaper)
-  o=$(one "$OLD" /root/before)
+  n=$(one "$NEW" "${NEW_CWD:-/root/onpaper}")
+  o=$(one "$OLD" "${OLD_CWD:-/root/before}")
   printf '轮 %s  新 %10s  旧 %10s   %s\n' "$i" "$n" "$o" \
     "$(awk -v n="$n" -v o="$o" 'BEGIN{ if(o>0) printf "%+.1f%%", (n/o-1)*100; else print "-" }')"
 done

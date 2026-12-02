@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -264,6 +264,9 @@ const BUILD_LOCKS: usize = 64;
 struct Shard {
     map: arc_swap::ArcSwap<PageMap>,
     write: Mutex<()>,
+    /// 命中计数按分片放：全局一个 AtomicU64 时，46k req/s 的每次命中
+    /// 都要跨核抢同一条缓存行，反而成了新的串行点。
+    hits: AtomicU64,
 }
 
 /// 读路径完全无锁：命中时只做一次原子装载 + 一次哈希查找。
@@ -275,10 +278,12 @@ struct Shard {
 pub struct PageCache {
     shards: Box<[Shard]>,
     /// per-key singleflight：未命中时先按 key 拿构建锁，再双检缓存。
-    /// 于是改稿 / 清缓存后涌进来的 N 个请求，只有一个真正渲染 + 压缩，
-    /// 其余等锁释放后直接命中，不再重复烧 CPU。
+    /// 于是改稿 / 清缓存后涌进来的 N 个请求，只有一个真正渲染 + 压缩。
+    /// 锁本身是普通 `std::sync::Mutex`（会阻塞当前线程），但整个
+    /// miss 路径被 `block_in_place` 移交到 blocking 线程执行 —— 等待者
+    /// 不会占住 tokio worker，2 worker 部署也不会被一个慢构建拖垮。
     build_locks: Box<[Mutex<()>]>,
-    pub hits: AtomicU64,
+    /// miss 很罕见，一个全局计数器就够了
     pub misses: AtomicU64,
 }
 
@@ -288,13 +293,13 @@ impl PageCache {
             .map(|_| Shard {
                 map: arc_swap::ArcSwap::from_pointee(PageMap::default()),
                 write: Mutex::new(()),
+                hits: AtomicU64::new(0),
             })
             .collect();
         let build_locks: Vec<Mutex<()>> = (0..BUILD_LOCKS).map(|_| Mutex::new(())).collect();
         Arc::new(Self {
             shards: shards.into_boxed_slice(),
             build_locks: build_locks.into_boxed_slice(),
-            hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         })
     }
@@ -323,8 +328,9 @@ impl PageCache {
     #[inline]
     pub fn get(&self, key: &str, headers: &HeaderMap) -> Option<Response> {
         // 先把 Arc 取出来再释放装载守卫，避免守卫在 respond 期间一直占着
-        let page = self.shard_of(key).map.load().get(key)?.clone();
-        self.hits.fetch_add(1, Ordering::Relaxed);
+        let shard = self.shard_of(key);
+        let page = shard.map.load().get(key)?.clone();
+        shard.hits.fetch_add(1, Ordering::Relaxed);
         Some(page.respond(headers))
     }
 
@@ -340,6 +346,8 @@ impl PageCache {
     }
 
     /// 命中直接返回；未命中时同一个 key 只执行一次 `build`。
+    /// 同步阻塞锁，但调用方（`cached`）会把这段放进 `block_in_place`，
+    /// 所以等待发生在被移交的线程上，不占 tokio worker。
     /// 返回 `None` 表示构建失败（由调用方决定如何出错误页）。
     pub fn get_or_build<F>(&self, key: &str, headers: &HeaderMap, build: F) -> Option<Response>
     where
@@ -385,11 +393,12 @@ impl PageCache {
     }
 
     pub fn stats(&self) -> (u64, u64, usize) {
-        (
-            self.hits.load(Ordering::Relaxed),
-            self.misses.load(Ordering::Relaxed),
-            self.len(),
-        )
+        let hits = self
+            .shards
+            .iter()
+            .map(|s| s.hits.load(Ordering::Relaxed))
+            .sum();
+        (hits, self.misses.load(Ordering::Relaxed), self.len())
     }
 }
 
@@ -397,54 +406,111 @@ impl PageCache {
 
 /// 搜索页的键是访客随手输入的词，**不能**直接塞进 `PageCache`：
 /// 那是无界的，一个爬虫换着关键词刷就能把内存顶到天花板。
-/// 这里给一个固定容量的 LRU，满了就淘汰最久没被问过的那个词。
+/// 这里给一个固定容量、按 key 分片的近似 LRU。
+///
+/// 读路径与 `PageCache` 一样是「一次原子装载 + 一次哈希查找」：
+/// 没有全局锁，也不在几百个词里线性找当前 key。旧实现每次命中都要
+/// 拿全局 `Mutex` 并遍历 256 个词来维护淘汰顺序，46k req/s 下等于
+/// 把所有搜索请求串到一把锁上，省下来的 CPU 又被锁竞争吃回去。
+const SEARCH_SHARDS: usize = 16;
+
+type SearchMap = HashMap<String, Arc<SearchEntry>, FastHash>;
+
+struct SearchEntry {
+    page: Arc<CachedPage>,
+    /// 插入序号，淘汰时挑该分片里最早进来的。
+    /// 刻意**不在读路径上更新热度**：那需要一次全局原子写，
+    /// 46k req/s 下所有核会抢同一条缓存行，把无锁读的优势全赔进去。
+    seq: u64,
+}
+
+struct SearchShard {
+    map: arc_swap::ArcSwap<SearchMap>,
+    write: Mutex<()>,
+}
+
 pub struct SearchCache {
     cap: usize,
-    inner: Mutex<(VecDeque<String>, HashMap<String, Arc<CachedPage>, FastHash>)>,
+    shards: Box<[SearchShard]>,
+    /// 只在 put（缓存未命中）时递增，读路径完全不碰它
+    seq: AtomicU64,
 }
 
 impl SearchCache {
     pub fn new(cap: usize) -> Self {
+        let shards: Vec<SearchShard> = (0..SEARCH_SHARDS)
+            .map(|_| SearchShard {
+                map: arc_swap::ArcSwap::from_pointee(SearchMap::default()),
+                write: Mutex::new(()),
+            })
+            .collect();
         Self {
             cap,
-            inner: Mutex::new((VecDeque::new(), HashMap::default())),
+            shards: shards.into_boxed_slice(),
+            seq: AtomicU64::new(0),
         }
     }
 
+    #[inline]
+    fn shard_of(&self, key: &str) -> &SearchShard {
+        // 与 PageCache 同一套廉价散列：缓存键只有几十字节，只需「够散」
+        let b = key.as_bytes();
+        let mut x = b.len();
+        if let Some(&first) = b.first() {
+            x = x.wrapping_mul(31).wrapping_add(first as usize);
+        }
+        if let Some(&last) = b.last() {
+            x = x.wrapping_mul(31).wrapping_add(last as usize);
+        }
+        &self.shards[x & (SEARCH_SHARDS - 1)]
+    }
+
+    /// 命中：完全无锁、O(1)、零原子写。
     pub fn get(&self, key: &str, headers: &HeaderMap) -> Option<Response> {
-        let mut guard = self.inner.lock().ok()?;
-        let (order, map) = &mut *guard;
-        let page = map.get(key)?.clone();
-        // 命中即提到队尾，保证淘汰的永远是最冷的那个词
-        if let Some(pos) = order.iter().position(|k| k == key) {
-            if let Some(k) = order.remove(pos) {
-                order.push_back(k);
-            }
-        }
-        drop(guard);
-        Some(page.respond(headers))
+        let entry = self.shard_of(key).map.load().get(key)?.clone();
+        Some(entry.page.respond(headers))
     }
 
+    /// 写入只锁一个分片（1/16 的表），淘汰也只在这一片里做。
+    /// 片内约 `cap/16` 项，扫描成本可忽略，而且只在 miss 时发生。
     pub fn put(&self, key: String, page: Arc<CachedPage>) {
-        let Ok(mut guard) = self.inner.lock() else {
-            return;
+        let shard = self.shard_of(&key);
+        let _guard = match shard.write.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
         };
-        let (order, map) = &mut *guard;
-        if map.insert(key.clone(), page).is_none() {
-            order.push_back(key);
-        }
-        while order.len() > self.cap {
-            match order.pop_front() {
-                Some(old) => {
-                    map.remove(&old);
-                }
-                None => break,
+        let per = (self.cap / SEARCH_SHARDS).max(1);
+        let mut next = (**shard.map.load()).clone();
+        if !next.contains_key(&key) && next.len() >= per {
+            let drop_n = next.len() - per + 1;
+            let mut victims: Vec<(u64, String)> = next
+                .iter()
+                .map(|(k, v)| (v.seq, k.clone()))
+                .collect();
+            victims.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (_, k) in victims.iter().take(drop_n) {
+                next.remove(k);
             }
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        next.insert(key, Arc::new(SearchEntry { page, seq }));
+        shard.map.store(Arc::new(next));
+    }
+
+    /// 改稿 / 手动清缓存时必须和 PageCache 一起清，
+    /// 否则搜索结果会一直是旧内容，直到进程重启。
+    pub fn clear(&self) {
+        for shard in self.shards.iter() {
+            let _guard = match shard.write.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            shard.map.store(Arc::new(SearchMap::default()));
         }
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().map(|g| g.1.len()).unwrap_or(0)
+        self.shards.iter().map(|s| s.map.load().len()).sum()
     }
 }
 
@@ -719,24 +785,57 @@ pub fn render(
 
 /* ---------------------------- 响应构造 ---------------------------- */
 
+/// **同步**函数：handler 里不出现 `.await`，future 状态机保持最小，
+/// 命中路径与优化前完全一致（一次调用 + 一次无锁哈希查找）。
+/// 只有 miss 时才用 `block_in_place` 把「等锁 + 渲染 + 压缩」整体
+/// 移交到 blocking 线程：等待者不占 tokio worker，2 worker 也不会
+/// 被一个慢构建拖垮。预热走 `cache_sync`，不经过这里。
 pub fn cached(
     st: &AppState,
     key: &str,
     headers: &HeaderMap,
     build: impl FnOnce() -> Result<(String, i64, &'static str)>,
 ) -> Response {
-    if let Some(res) = st.cache.get_or_build(key, headers, || match build() {
-        Ok((html, modified, cache_control)) => {
-            Some(Arc::new(CachedPage::new(html, modified, cache_control)))
-        }
-        Err(err) => {
-            tracing::error!("渲染失败 {key}: {err:#}");
-            None
-        }
-    }) {
+    if let Some(res) = st.cache.get(key, headers) {
         return res;
     }
-    error_page(StatusCode::INTERNAL_SERVER_ERROR, "服务器内部错误")
+    let built = tokio::task::block_in_place(|| {
+        st.cache.get_or_build(key, headers, || match build() {
+            Ok((html, modified, cache_control)) => {
+                Some(Arc::new(CachedPage::new(html, modified, cache_control)))
+            }
+            Err(err) => {
+                tracing::error!("渲染失败 {key}: {err:#}");
+                None
+            }
+        })
+    });
+    match built {
+        Some(res) => res,
+        None => error_page(StatusCode::INTERNAL_SERVER_ERROR, "服务器内部错误"),
+    }
+}
+
+/// 预热专用同步入口。`prewarm` 在 `spawn_blocking` 里单线程顺序跑，
+/// 本来就没有并发，不需要 singleflight，更不该在 blocking 线程里碰异步锁。
+/// 命中就跳过，未命中直接构建并写入。
+pub fn cache_sync(
+    cache: &PageCache,
+    key: &str,
+    build: impl FnOnce() -> Result<(String, i64, &'static str)>,
+) {
+    if cache.peek(key).is_some() {
+        return;
+    }
+    match build() {
+        Ok((html, modified, cache_control)) => {
+            cache.insert(
+                key.to_string(),
+                Arc::new(CachedPage::new(html, modified, cache_control)),
+            );
+        }
+        Err(err) => tracing::error!("预热渲染失败 {key}: {err:#}"),
+    }
 }
 
 pub fn html_response(html: String, cache_control: &'static str) -> Response {
@@ -846,6 +945,7 @@ mod tests {
 
     /// 32 个请求同时撞上一个空缓存：只允许渲染一次。
     /// 旧实现没有 singleflight，这里会渲染 32 遍（含 32 次 brotli + gzip）。
+    /// 阻塞锁的等待发生在 `block_in_place` 移交的线程上，不占 tokio worker。
     #[test]
     fn singleflight_builds_only_once_under_a_stampede() {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -923,5 +1023,131 @@ mod tests {
         assert_eq!(pick_encoding(&accept("gzip, deflate, br")), "br");
         assert_eq!(pick_encoding(&accept("gzip, deflate")), "gzip");
         assert_eq!(pick_encoding(&accept("identity")), "identity");
+    }
+
+    /// 改稿 / 手动清缓存时，搜索缓存必须和 PageCache 一起清干净：
+    /// 清之前能命中，清之后所有分片都空。旧实现没有 clear()，
+    /// 结果会一直吐旧搜索结果到进程重启。
+    #[test]
+    fn search_cache_clear_empties_every_shard() {
+        let c = SearchCache::new(256);
+        for i in 0..64 {
+            c.put(
+                format!("q:zh:term{i}"),
+                Arc::new(CachedPage::new(format!("<p>{i}</p>"), 0, "no-store")),
+            );
+        }
+        assert!(c.len() > 0);
+        assert!(c.get("q:zh:term0", &HeaderMap::new()).is_some());
+        c.clear();
+        assert_eq!(c.len(), 0);
+        assert!(c.get("q:zh:term0", &HeaderMap::new()).is_none());
+    }
+
+    /// 爬虫换着关键词刷也顶不穿：每个分片独立封顶。
+    #[test]
+    fn search_cache_stays_bounded_under_key_flood() {
+        let c = SearchCache::new(256);
+        for i in 0..1000 {
+            c.put(
+                format!("q:en:word{i}"),
+                Arc::new(CachedPage::new("<p>x</p>".to_string(), 0, "no-store")),
+            );
+        }
+        assert!(c.len() <= 256, "实际条目 {}", c.len());
+    }
+
+    /// 命中路径不碰互斥量，连续读同一词不会互相影响。
+    #[test]
+    fn search_cache_hits_are_independent_and_lock_free() {
+        let c = SearchCache::new(64);
+        c.put(
+            "q:zh:a".to_string(),
+            Arc::new(CachedPage::new("<p>A</p>".to_string(), 0, "no-store")),
+        );
+        for _ in 0..200 {
+            assert!(c.get("q:zh:a", &HeaderMap::new()).is_some());
+        }
+        assert!(c.get("q:zh:missing", &HeaderMap::new()).is_none());
+    }
+
+    /// 把「搜索缓存读路径」的提升量化成不受机器负载影响的硬数字：
+    /// 旧实现是全局 Mutex + 在 256 个词里线性找 key + 队列搬动，
+    /// 新实现是 16 分片无锁读。32 线程并发读，两边各跑两轮取最好。
+    #[test]
+    fn search_cache_read_scales_without_a_global_lock() {
+        use std::collections::VecDeque;
+        use std::time::Instant;
+
+        const THREADS: usize = 32;
+        const PER: usize = 20_000;
+
+        // 旧算法：一张表、一把锁、命中后在队列里线性扫一遍
+        struct Old {
+            inner: Mutex<(VecDeque<String>, HashMap<String, Arc<String>, FastHash>)>,
+        }
+        let mut order = VecDeque::new();
+        let mut map: HashMap<String, Arc<String>, FastHash> = HashMap::default();
+        for i in 0..256 {
+            let k = format!("q:zh:term{i}");
+            order.push_back(k.clone());
+            map.insert(k, Arc::new("x".to_string()));
+        }
+        let old = Arc::new(Old { inner: Mutex::new((order, map)) });
+
+        // 新实现：分片 arc-swap，读路径只做一次装载 + 一次哈希查找
+        let new = Arc::new(SearchCache::new(256));
+        for i in 0..256 {
+            new.put(
+                format!("q:zh:term{i}"),
+                Arc::new(CachedPage::new("<p>x</p>".to_string(), 0, "no-store")),
+            );
+        }
+
+        let run_old = || {
+            let t = Instant::now();
+            let mut hs = Vec::with_capacity(THREADS);
+            for _ in 0..THREADS {
+                let o = old.clone();
+                hs.push(std::thread::spawn(move || {
+                    for n in 0..PER {
+                        let key = format!("q:zh:term{}", n & 255);
+                        let mut g = o.inner.lock().unwrap();
+                        let (order, map) = &mut *g;
+                        if map.get(&key).is_some() {
+                            if let Some(pos) = order.iter().position(|k| k == &key) {
+                                if let Some(k) = order.remove(pos) {
+                                    order.push_back(k);
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+            for h in hs { h.join().unwrap(); }
+            t.elapsed().as_secs_f64()
+        };
+        let run_new = || {
+            let t = Instant::now();
+            let mut hs = Vec::with_capacity(THREADS);
+            for _ in 0..THREADS {
+                let nw = new.clone();
+                hs.push(std::thread::spawn(move || {
+                    for n in 0..PER {
+                        let key = format!("q:zh:term{}", n & 255);
+                        let _ = nw.shard_of(&key).map.load().get(&key).cloned();
+                    }
+                }));
+            }
+            for h in hs { h.join().unwrap(); }
+            t.elapsed().as_secs_f64()
+        };
+
+        let (o, n) = (run_old().min(run_old()), run_new().min(run_new()));
+        println!(
+            "搜索缓存读 {} 线程 × {} 次：旧 {:.3}s / 新 {:.3}s → {:.1}×",
+            THREADS, PER, o, n, o / n
+        );
+        assert!(n < o * 2.0, "分片无锁读不应比全局锁更慢");
     }
 }

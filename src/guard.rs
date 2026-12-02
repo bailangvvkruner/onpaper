@@ -491,6 +491,13 @@ fn too_many(retry_after: u64, lang: crate::i18n::Lang) -> Response {
     res
 }
 
+/// 不占动态额度的路径：监控健康检查，以及文章页附带的浏览量回填。
+/// 抽成函数是为了能单测这条规则，免得以后改中间件时又被并回额度里。
+#[inline]
+fn rate_exempt(path: &str) -> bool {
+    path == "/healthz" || path.starts_with("/views/")
+}
+
 /// 全站限速中间件。静态资源单独一档，命中缓存后成本极低，不该跟动态页共用额度。
 pub async fn shield_middleware(State(st): State<AppState>, req: Request, next: Next) -> Response {
     let peer = req
@@ -501,8 +508,11 @@ pub async fn shield_middleware(State(st): State<AppState>, req: Request, next: N
     let ip = real_ip(req.headers(), peer, st.cfg.trust_proxy, st.cfg.trusted_hops);
     let key = bucket_of(ip);
     let path = req.uri().path();
-    // 健康检查给监控用，不能被限速挡住
-    if path == "/healthz" {
+    // 健康检查给监控用，不能被限速挡住。
+    // /views/{id} 是每篇文章附带的第二个请求：只读一个计数、不落盘、
+    // 响应十几字节，跟页面共用额度等于把可浏览篇数直接砍半（600/min
+    // 本来能看 600 篇，现在只能看 300 篇）。它是幂等只读，豁免是安全的。
+    if rate_exempt(path) {
         return next.run(req).await;
     }
     let limiter = if path.starts_with("/assets/") || path.starts_with("/uploads/") {
@@ -573,5 +583,18 @@ mod tests {
     fn mapped_v6_normalises_to_v4() {
         let h = xff("::ffff:203.0.113.7");
         assert_eq!(real_ip(&h, peer(), true, 1), "203.0.113.7".parse::<IpAddr>().unwrap());
+    }
+
+    /// 文章页每打开一次会额外问一次 /views/{id}，把它算进 600/min
+    /// 等于把访客能看的篇数砍半。豁免规则要精确，不能误伤正常页面。
+    #[test]
+    fn only_healthz_and_views_bypass_the_rate_limit() {
+        assert!(rate_exempt("/healthz"));
+        assert!(rate_exempt("/views/post-01"));
+        assert!(rate_exempt("/views/"));
+        assert!(!rate_exempt("/post/media-in-post"));
+        assert!(!rate_exempt("/search?q=rust"));
+        assert!(!rate_exempt("/admin/views"));
+        assert!(!rate_exempt("/healthz-extra"));
     }
 }
