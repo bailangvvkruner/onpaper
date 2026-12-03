@@ -17,8 +17,12 @@ use crate::AppState;
 
 /// 全站 CSP。前后台共用一份：内联脚本与内联样式都已外置，
 /// `style-src` 不需要 `unsafe-inline`。
+/// `img-src` 放开外部图片：从别的博客导入的文章，图片几乎都在第三方图床上，
+/// 只允许 'self' 会让它们全部变成裂图（实测用户的 Kite 导入包 12 张全被 CSP 拦）。
+/// 只放图片，不碰 script/style/connect；HTTPS 站上的 http 图仍会被浏览器
+/// 按混合内容规则拦下，无需在 CSP 里额外收紧。
 pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
-     img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; \
+     img-src 'self' data: blob: https: http:; media-src 'self' blob:; font-src 'self'; \
      connect-src 'self'; object-src 'none'; frame-src 'none'; \
      worker-src 'none'; manifest-src 'self'; base-uri 'none'; \
      form-action 'self'; frame-ancestors 'self'";
@@ -1169,6 +1173,16 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::ACCEPT_ENCODING, HeaderValue::from_str(value).unwrap());
         h
+    }
+
+    /// 导入文章的图在第三方图床上，CSP 必须放行外链图片；
+    /// 但脚本、样式、连接仍只允许站内，不能因为图就整体放宽。
+    #[test]
+    fn csp_allows_remote_images_without_opening_scripts() {
+        assert!(CSP.contains("img-src 'self' data: blob: https: http:"), "{CSP}");
+        assert!(CSP.contains("script-src 'self';"), "{CSP}");
+        assert!(CSP.contains("style-src 'self';"), "{CSP}");
+        assert!(CSP.contains("connect-src 'self';"), "{CSP}");
     }
 
     /// 小资源不预压缩，绝不能声明 Content-Encoding（浏览器会 ERR_CONTENT_DECODING_FAILED）
