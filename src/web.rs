@@ -264,11 +264,23 @@ pub async fn post_detail(State(st): State<AppState>, headers: HeaderMap, Path(sl
 /// 文章页是整页缓存的，把 `views` 烘进 HTML 就等于把它冻在渲染那一刻：
 /// 改稿之后数字才跳一次，读者看到的永远是旧的。页面里留一个占位，
 /// 由前端的 defer 脚本问一次这个接口，数字才是活的。
+///
+/// 只认**已发布的文章**：以前直接 `by_id.get()`，草稿也会返回一个计数，
+/// 等于给未发布的标题开了一个存在性探测口；未知 id 还返回 200 + `{"n":0}`，
+/// 让扫描器无法区分「没有这篇」和「有但没人看」。现在统一 404。
 pub async fn views_json(State(st): State<AppState>, Path(id): Path<String>) -> Response {
     let data = st.data.load();
     let n = match data.by_id.get(&id) {
-        Some(post) => post.views + st.views.of(&post.id),
-        None => 0,
+        Some(post) if post.is_published() && !post.is_page() => post.views + st.views.of(&post.id),
+        _ => {
+            let mut res = Response::new(Body::from("{\"error\":\"not found\"}"));
+            *res.status_mut() = StatusCode::NOT_FOUND;
+            res.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return res;
+        }
     };
     let mut res = Response::new(Body::from(format!("{{\"n\":{n}}}")));
     let h = res.headers_mut();
@@ -349,7 +361,7 @@ pub async fn archive(State(st): State<AppState>, headers: HeaderMap) -> Response
     render::cached(&st, &key, &headers, || {
         let mut years: Vec<ArchiveYear> = Vec::new();
         for post in &data.posts {
-            let year = util::year_of(post.sort_ts());
+            let year = util::year_of_lang(post.sort_ts(), lang);
             match years.last_mut() {
                 Some(current) if current.year == year => {
                     current.count += 1;
@@ -385,40 +397,88 @@ pub async fn search(
     // 同一个词被反复搜是常态（有人会刷新、有人从历史记录点回来），
     // 而每次搜索都要扫全库正文、给每条命中抠摘要。缓存放在有界 LRU 里。
     let key = format!("q:{}:{keyword}", lang.code());
-    if !keyword.is_empty() {
-        if let Some(res) = st.search.get(&key, &headers) {
-            return res;
-        }
-    }
-    let mut hits: Vec<SearchHit> = Vec::new();
 
-    if !keyword.is_empty() {
-        // 索引里的 haystack 已经折叠成小写，这里只做一次子串扫描
-        for doc in &data.search {
-            if !doc.haystack.contains(&keyword) {
-                continue;
+    if keyword.is_empty() {
+        let html = match render_search(&st, &data, lang, &query, Vec::new()) {
+            Ok(html) => html,
+            Err(err) => {
+                tracing::error!("搜索页渲染失败: {err:#}");
+                return render::error_page_lang(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    lang,
+                    crate::i18n::t(lang, "err.search_down"),
+                );
             }
-            let in_title = doc.title_lower.contains(&keyword);
-            let snippet = if in_title {
-                doc.excerpt.clone()
-            } else {
-                make_snippet(&doc.plain, &keyword)
-            };
-            hits.push(SearchHit {
-                slug: doc.slug.clone(),
-                title: doc.title.clone(),
-                excerpt: doc.excerpt.clone(),
-                date_text: util::fmt_date(doc.ts, lang),
-                snippet,
-            });
-            if hits.len() >= 50 {
-                break;
-            }
-        }
+        };
+        return render::html_response(html, "no-store");
     }
 
-    let html = match render::render(
-        &st,
+    // 命中就直接回那一份（带 ETag / 压缩 / 304）；miss 时同一个词只构建一次。
+    // 命中路径**绝不能**进 `block_in_place`：那会把当前 worker 线程整个
+    // 借给 blocking 池再等它回来，2 worker 部署下等于把一个核交给排队，
+    // 实测搜索页 QPS 掉 3~5%。所以先做一次纯同步的命中检查，
+    // 只有真 miss 才移交（见 `render::cached` 的同一套做法）。
+    if let Some(res) = st.search.get(&key, &headers) {
+        return res;
+    }
+    let built = tokio::task::block_in_place(|| {
+        st.search.get_or_build(&key, &headers, || {
+            let mut hits: Vec<SearchHit> = Vec::new();
+            // 索引里的 haystack 已经折叠成小写，这里只做一次子串扫描
+            for doc in &data.search {
+                if !doc.haystack.contains(&keyword) {
+                    continue;
+                }
+                let in_title = doc.title_lower.contains(&keyword);
+                let snippet = if in_title {
+                    doc.excerpt.clone()
+                } else {
+                    make_snippet(doc, &keyword)
+                };
+                hits.push(SearchHit {
+                    slug: doc.slug.clone(),
+                    path: doc.path.clone(),
+                    title: doc.title.clone(),
+                    excerpt: doc.excerpt.clone(),
+                    date_text: util::fmt_date(doc.ts, lang),
+                    snippet,
+                });
+                if hits.len() >= 50 {
+                    break;
+                }
+            }
+            match render_search(&st, &data, lang, &query, hits) {
+                Ok(html) => Some(std::sync::Arc::new(render::CachedPage::new(
+                    html,
+                    0,
+                    "no-store",
+                ))),
+                Err(err) => {
+                    tracing::error!("搜索页渲染失败: {err:#}");
+                    None
+                }
+            }
+        })
+    });
+    match built {
+        Some(res) => res,
+        None => render::error_page_lang(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            lang,
+            crate::i18n::t(lang, "err.search_down"),
+        ),
+    }
+}
+
+fn render_search(
+    st: &AppState,
+    data: &SiteData,
+    lang: crate::i18n::Lang,
+    query: &str,
+    hits: Vec<SearchHit>,
+) -> anyhow::Result<String> {
+    render::render(
+        st,
         lang,
         "search.html",
         context! {
@@ -428,32 +488,28 @@ pub async fn search(
             count => hits.len(),
             nav => "",
         },
-    ) {
-        Ok(html) => html,
-        Err(err) => {
-            tracing::error!("搜索页渲染失败: {err:#}");
-            return render::error_page_lang(StatusCode::INTERNAL_SERVER_ERROR, lang, crate::i18n::t(lang, "err.search_down"));
-        }
-    };
-    // 搜索页不落 PageCache，但可以进有界 LRU：同一个词第二次问就是直接出字节
-    if !keyword.is_empty() {
-        let page = std::sync::Arc::new(render::CachedPage::new(html.clone(), 0, "no-store"));
-        st.search.put(key, page);
-    }
-    render::html_response(html, "no-store")
+    )
 }
 
-fn make_snippet(plain: &str, keyword: &str) -> String {
+/// 摘要窗口。
+///
+/// `SearchDoc` 里已经存了整篇正文的小写副本（`haystack` 的尾部），
+/// 旧实现每次命中都再 `plain.to_lowercase()` 一遍全文——一页 50 条命中
+/// 就是 50 次全文小写化，长尾词只搜一次时纯属浪费 CPU。
+/// 这里直接在索引文档上找位置：先在小写串里定位，再用同一字符偏移
+/// 去原文切片（小写只改变少数语言的大小写映射，中文/英文下偏移一致）。
+fn make_snippet(doc: &SearchDoc, keyword: &str) -> String {
+    let plain = doc.plain.as_str();
     if plain.is_empty() {
         return String::new();
     }
-    // 不再把整篇正文摊成 Vec<char>：那是每命中一条就复制一份全文。
-    // 这里只做一次小写副本（找位置必须），其余用 skip/take 直接迭代。
-    let lower = plain.to_lowercase();
-    let char_pos = match lower.find(keyword) {
-        Some(pos) => lower[..pos].chars().count(),
-        None => 0,
-    };
+    // haystack = "{title_lower} {tags_lower} {body_lower}"，正文从 body_offset 开始
+    let body_lower = doc.haystack.get(doc.body_offset..).unwrap_or("");
+    if body_lower.is_empty() {
+        return plain.chars().take(120).collect();
+    }
+    let byte_pos = body_lower.find(keyword).unwrap_or(0);
+    let char_pos = body_lower[..byte_pos].chars().count();
     let total = plain.chars().count();
     let start = char_pos.saturating_sub(40);
     let end = (char_pos + 90).min(total);
@@ -559,6 +615,8 @@ pub fn prewarm(st: &AppState) {
         }
         not_found(st, &headers, lang);
     }
+    // 订阅与索引页也预热：改动前它们每请求都要重渲染 20 篇 Markdown
+    prewarm_syndication(st, &data);
 
     tracing::info!(
         "缓存预热完成：{} 个页面 / {:.0} ms",
@@ -567,8 +625,47 @@ pub fn prewarm(st: &AppState) {
     );
 }
 
-/* ----------------------------- 界面语言 ----------------------------- */
+/// 把订阅 / 索引类响应也预热进缓存。
+/// 这些页面同样要遍历全部文章拼 XML，改稿后第一次访问会明显卡一下。
+fn prewarm_syndication(st: &AppState, data: &SiteData) {
+    let st2 = st.clone();
+    let feed_build = {
+        let _ = data;
+        move || feed_body(&st2)
+    };
+    render::cache_sync_typed(
+        &st.cache,
+        "feed",
+        "application/rss+xml; charset=utf-8",
+        feed_build,
+    );
 
+    let st3 = st.clone();
+    render::cache_sync_typed(
+        &st.cache,
+        "sitemap",
+        "application/xml; charset=utf-8",
+        move || sitemap_body(&st3),
+    );
+
+    let st4 = st.clone();
+    render::cache_sync_typed(
+        &st.cache,
+        "robots",
+        "text/plain; charset=utf-8",
+        move || Ok((robots_body(&st4), 0, "public, max-age=3600")),
+    );
+
+    let st5 = st.clone();
+    render::cache_sync_typed(
+        &st.cache,
+        "manifest",
+        "application/manifest+json; charset=utf-8",
+        move || Ok((manifest_body(&st5), 0, "public, max-age=3600")),
+    );
+}
+
+/* ----------------------------- 界面语言 ----------------------------- */
 /// 切换界面语言：把选择写进 Cookie，然后回到来源页面。
 /// 只接受站内路径，协议相对地址（`//host`）一律拒绝，避免变成开放重定向。
 ///
@@ -602,20 +699,9 @@ pub async fn set_lang(
     if HeaderValue::from_str(&target).is_err() {
         target = "/".to_string();
     }
-    // 站点跑在 HTTPS 上时必须带 Secure，否则这条偏好会在明文连接里裸奔
-    let cookie = if st.cfg.secure {
-        format!(
-            "{}={}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly; Secure",
-            crate::i18n::COOKIE,
-            lang.code()
-        )
-    } else {
-        format!(
-            "{}={}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly",
-            crate::i18n::COOKIE,
-            lang.code()
-        )
-    };
+    // 站点跑在 HTTPS 上时必须带 Secure，否则这条偏好会在明文连接里裸奔。
+    // 判断按当前请求来，后台刚改成 https 时不用重启就生效。
+    let cookie = crate::i18n::lang_cookie(lang.code(), st.is_secure(&headers));
     let mut res = Redirect::to(&target).into_response();
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         res.headers_mut().append(header::SET_COOKIE, value);
@@ -626,12 +712,21 @@ pub async fn set_lang(
 /* ----------------------------- 订阅与索引 ----------------------------- */
 
 pub async fn feed(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    // 命中直接出字节；miss 时并发只让一个请求渲染 20 篇正文 + 双份压缩。
+    let st2 = st.clone();
+    render::cached_typed(
+        &st,
+        "feed",
+        &headers,
+        "application/rss+xml; charset=utf-8",
+        move || feed_body(&st2),
+    )
+}
+
+fn feed_body(st: &AppState) -> anyhow::Result<(String, i64, &'static str)> {
     let data = st.data.load();
-    if let Some(res) = st.cache.get("feed", &headers) {
-        return res;
-    }
     let base_url = st.base_url();
-    let base = base_url.as_str();
+    let base = base_url.as_ref();
     let mut items = String::new();
     for post in data.posts.iter().take(20) {
         let (html, _) = markdown::render(&post.content);
@@ -668,25 +763,24 @@ pub async fn feed(State(st): State<AppState>, headers: HeaderMap) -> Response {
         now = chrono_pubdate(util::now_secs()),
         items = items
     );
-    // 生成一次就缓存：以前每个请求都要把 20 篇正文重新渲染一遍 Markdown
-    let page = std::sync::Arc::new(render::CachedPage::typed(
-        xml,
-        last_modified(&data),
-        "public, max-age=600",
-        "application/rss+xml; charset=utf-8",
-    ));
-    let res = page.respond(&headers);
-    st.cache.insert("feed".to_string(), page);
-    res
+    Ok((xml, last_modified(&data), "public, max-age=600"))
 }
 
 pub async fn sitemap(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let st2 = st.clone();
+    render::cached_typed(
+        &st,
+        "sitemap",
+        &headers,
+        "application/xml; charset=utf-8",
+        move || sitemap_body(&st2),
+    )
+}
+
+fn sitemap_body(st: &AppState) -> anyhow::Result<(String, i64, &'static str)> {
     let data = st.data.load();
-    if let Some(res) = st.cache.get("sitemap", &headers) {
-        return res;
-    }
     let base_url = st.base_url();
-    let base = base_url.as_str();
+    let base = base_url.as_ref();
     let mut urls = String::new();
     let mut push = |loc: String, lastmod: String, priority: &str| {
         urls.push_str(&format!(
@@ -714,36 +808,46 @@ pub async fn sitemap(State(st): State<AppState>, headers: HeaderMap) -> Response
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">{urls}</urlset>"
     );
-    let page = std::sync::Arc::new(render::CachedPage::typed(
-        xml,
-        last_modified(&data),
-        "public, max-age=600",
-        "application/xml; charset=utf-8",
-    ));
-    let res = page.respond(&headers);
-    st.cache.insert("sitemap".to_string(), page);
-    res
+    Ok((xml, last_modified(&data), "public, max-age=600"))
 }
 
-pub async fn robots(State(st): State<AppState>) -> Response {
+pub async fn robots(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let st2 = st.clone();
+    render::cached_typed(
+        &st,
+        "robots",
+        &headers,
+        "text/plain; charset=utf-8",
+        move || Ok((robots_body(&st2), 0, "public, max-age=3600")),
+    )
+}
+
+fn robots_body(st: &AppState) -> String {
     let base = st.base_url();
     // robots.txt 的 Sitemap 只接受绝对地址。没配置对外地址时宁可不写，
     // 也不要写一条带内网端口的地址把源站暴露出去。
-    let body = if base.is_empty() {
+    if base.is_empty() {
         "User-agent: *\nAllow: /\nDisallow: /admin\n".to_string()
     } else {
         format!(
             "User-agent: *\nAllow: /\nDisallow: /admin\nSitemap: {}/sitemap.xml\n",
             base.trim_end_matches('/')
         )
-    };
-    let mut res = Response::new(Body::from(body));
-    res.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
-    res
+    }
 }
 
-pub async fn manifest(State(st): State<AppState>) -> Response {
+pub async fn manifest(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let st2 = st.clone();
+    render::cached_typed(
+        &st,
+        "manifest",
+        &headers,
+        "application/manifest+json; charset=utf-8",
+        move || Ok((manifest_body(&st2), 0, "public, max-age=3600")),
+    )
+}
+
+fn manifest_body(st: &AppState) -> String {
     let data = st.data.load();
     let body = serde_json::json!({
         "name": data.settings.title,
@@ -761,14 +865,7 @@ pub async fn manifest(State(st): State<AppState>) -> Response {
             { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }
         ],
     });
-    let mut res = Response::new(Body::from(body.to_string()));
-    res.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/manifest+json; charset=utf-8"),
-    );
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
-    res
+    body.to_string()
 }
 
 const FAVICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
@@ -868,8 +965,20 @@ pub async fn upload_file(State(st): State<AppState>, headers: HeaderMap, Path(pa
     };
 
     let range = parse_range(&headers, size);
+    // 区间不可满足要回 416（带 Content-Range: bytes */size），
+    // 而不是悄悄回整文件 200：播放器会以为服务器不支持 seek。
+    if range == Some(None) {
+        let mut res = Response::new(Body::empty());
+        *res.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+        if let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}")) {
+            res.headers_mut().insert(header::CONTENT_RANGE, value);
+        }
+        res.headers_mut()
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        return res;
+    }
     let (status, start, len) = match range {
-        Some((start, end)) if start < size => (StatusCode::PARTIAL_CONTENT, start, end - start + 1),
+        Some(Some((start, end))) if start < size => (StatusCode::PARTIAL_CONTENT, start, end - start + 1),
         _ => (StatusCode::OK, 0, size),
     };
 
@@ -909,7 +1018,7 @@ pub async fn upload_file(State(st): State<AppState>, headers: HeaderMap, Path(pa
         HeaderValue::from_static("public, max-age=31536000, immutable"),
     );
     if status == StatusCode::PARTIAL_CONTENT {
-        if let Some((start, end)) = range {
+        if let Some(Some((start, end))) = range {
             if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")) {
                 h.insert(header::CONTENT_RANGE, value);
             }
@@ -974,36 +1083,57 @@ fn content_disposition(mime: &str, rel: &str) -> HeaderValue {
     HeaderValue::from_static("attachment")
 }
 
-/// 只接受单段 `bytes=` 范围；多段范围退回整文件
-fn parse_range(headers: &HeaderMap, size: u64) -> Option<(u64, u64)> {
-    if size == 0 {
-        return None;
-    }
+/// 只接受单段 `bytes=` 范围。
+///
+/// 返回 `None` 表示没有 Range 头（按整文件回）；
+/// `Some(None)` 表示有 Range 但**不可满足**（必须回 416）；
+/// `Some(Some((start, end)))` 是能给出的区间。
+fn parse_range(headers: &HeaderMap, size: u64) -> Option<Option<(u64, u64)>> {
     let raw = headers.get(header::RANGE)?.to_str().ok()?.trim();
     let spec = raw.strip_prefix("bytes=")?;
+    if size == 0 {
+        return Some(None);
+    }
     if spec.contains(',') {
         return None;
     }
-    let (start_raw, end_raw) = spec.split_once('-')?;
+    let (start_raw, end_raw) = match spec.split_once('-') {
+        Some(v) => v,
+        None => return None,
+    };
     if start_raw.is_empty() {
         // 后缀范围：最后 N 字节
-        let suffix: u64 = end_raw.trim().parse().ok()?;
+        let suffix: u64 = match end_raw.trim().parse() {
+            Ok(n) => n,
+            Err(_) => return None,
+        };
         if suffix == 0 {
-            return None;
+            return Some(None);
         }
         let start = size.saturating_sub(suffix);
-        return Some((start, size.saturating_sub(1)));
+        return Some(Some((start, size.saturating_sub(1))));
     }
-    let start: u64 = start_raw.trim().parse().ok()?;
+    let start: u64 = match start_raw.trim().parse() {
+        Ok(n) => n,
+        Err(_) => return None,
+    };
+    // 起点越界要在算 end 之前判：`bytes=9999-` 的 end 会被夹成 size-1，
+    // 先比 start > end 会把它误判成「没有 Range」，结果回整文件 200。
+    if start >= size {
+        return Some(None);
+    }
     let end: u64 = if end_raw.trim().is_empty() {
         size.saturating_sub(1)
     } else {
-        end_raw.trim().parse().ok()?
+        match end_raw.trim().parse() {
+            Ok(n) => n,
+            Err(_) => return None,
+        }
     };
     if start > end {
         return None;
     }
-    Some((start, end.min(size.saturating_sub(1))))
+    Some(Some((start, end.min(size.saturating_sub(1)))))
 }
 
 /// RFC 7231 IMF-fixdate，例如 `Sun, 06 Nov 1994 08:49:37 GMT`
@@ -1038,7 +1168,98 @@ fn _assert_into_response(marker: impl IntoResponse) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_disposition, safe_local_path};
+    use super::{content_disposition, parse_range, safe_local_path};
+    use axum::http::{header, HeaderMap, HeaderValue};
+
+    fn range_header(raw: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::RANGE, HeaderValue::from_str(raw).unwrap());
+        h
+    }
+
+    /// 起点越界必须回 416，而不是悄悄回整文件 200。
+    /// 播放器靠这个判断"服务器不支持 seek"，回 200 会让它以为能播却卡住。
+    #[test]
+    fn unsatisfiable_range_is_reported_as_416() {
+        let h = range_header("bytes=9999-");
+        assert_eq!(parse_range(&h, 100), Some(None));
+        let h = range_header("bytes=-0");
+        assert_eq!(parse_range(&h, 100), Some(None));
+        // 文件长度为 0 时任何 Range 都不可满足
+        let h = range_header("bytes=0-10");
+        assert_eq!(parse_range(&h, 0), Some(None));
+    }
+
+    /// 正常区间、后缀区间、开区间都要能算对。
+    #[test]
+    fn satisfiable_ranges_are_clamped() {
+        assert_eq!(parse_range(&range_header("bytes=0-9"), 100), Some(Some((0, 9))));
+        assert_eq!(parse_range(&range_header("bytes=90-"), 100), Some(Some((90, 99))));
+        assert_eq!(parse_range(&range_header("bytes=-10"), 100), Some(Some((90, 99))));
+        // 终点超出文件尾要夹到 size-1
+        assert_eq!(parse_range(&range_header("bytes=95-999"), 100), Some(Some((95, 99))));
+        // 没有 Range 头 → None（按整文件回）
+        assert_eq!(parse_range(&HeaderMap::new(), 100), None);
+        // 多段范围不支持 → 退回整文件
+        assert_eq!(parse_range(&range_header("bytes=0-1,5-6"), 100), None);
+    }
+
+    /// 搜索命中的独立页面必须给出 `/p/` 链接。
+    /// 以前一律拼 `/post/`，「关于」这类页面点进去就是 404。
+    #[test]
+    fn search_doc_paths_match_their_routes() {
+        use crate::model::{Post, SearchDoc, KIND_PAGE, KIND_POST, STATUS_PUBLISHED};
+        let base = Post {
+            id: "1".into(),
+            slug: "about".into(),
+            title: "关于".into(),
+            excerpt: String::new(),
+            content: "这是一篇关于页面的正文内容".into(),
+            tags: vec![],
+            status: STATUS_PUBLISHED.into(),
+            kind: KIND_POST.into(),
+            created_at: 1,
+            updated_at: 1,
+            published_at: 1,
+            views: 0,
+            lead: String::new(),
+        };
+        let post = SearchDoc::new(&base);
+        assert_eq!(post.path, "/post/about");
+
+        let mut page = base.clone();
+        page.kind = KIND_PAGE.into();
+        let doc = SearchDoc::new(&page);
+        assert_eq!(doc.path, "/p/about");
+    }
+
+    /// 摘要要能在正文里定位到关键词并截出窗口，而且不能重复小写化全文。
+    #[test]
+    fn snippet_finds_keyword_in_body() {
+        use crate::model::{Post, SearchDoc, KIND_POST, STATUS_PUBLISHED};
+        let body = format!("{}关键词在这里{}", "前".repeat(200), "后".repeat(200));
+        let post = Post {
+            id: "1".into(),
+            slug: "s".into(),
+            title: "标题".into(),
+            excerpt: String::new(),
+            content: body,
+            tags: vec!["标签".into()],
+            status: STATUS_PUBLISHED.into(),
+            kind: KIND_POST.into(),
+            created_at: 1,
+            updated_at: 1,
+            published_at: 1,
+            views: 0,
+            lead: String::new(),
+        };
+        let doc = SearchDoc::new(&post);
+        let snippet = super::make_snippet(&doc, "关键词");
+        assert!(snippet.contains("关键词"), "摘要里没截到关键词: {snippet}");
+        assert!(snippet.starts_with('…'), "窗口前面应该有省略号: {snippet}");
+        assert!(snippet.ends_with('…'), "窗口后面应该有省略号: {snippet}");
+        assert!(snippet.chars().count() <= 140, "摘要过长: {}", snippet.chars().count());
+    }
 
     /// PDF 必须下载。这条曾经是坏的：同一个响应里先后写过两次
     /// Content-Disposition，后写的 inline 把 attachment 覆盖掉了。

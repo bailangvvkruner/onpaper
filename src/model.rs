@@ -181,6 +181,9 @@ pub struct ArchiveYear {
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchHit {
     pub slug: String,
+    /// 直达路径。独立页面挂在 `/p/{slug}`，文章挂在 `/post/{slug}`——
+    /// 以前一律拼 `/post/`，搜到「关于」这类页面点进去就是 404。
+    pub path: String,
     pub title: String,
     pub excerpt: String,
     pub date_text: String,
@@ -192,6 +195,7 @@ pub struct SearchHit {
 #[derive(Debug, Clone)]
 pub struct SearchDoc {
     pub slug: String,
+    pub path: String,
     pub title: String,
     pub title_lower: String,
     pub excerpt: String,
@@ -199,6 +203,9 @@ pub struct SearchDoc {
     pub ts: i64,
     pub plain: String,
     pub haystack: String,
+    /// `haystack` 里正文小写副本的起始字节下标。
+    /// 摘要窗口直接从这里往后找，不必每次命中再 `to_lowercase()` 一遍全文。
+    pub body_offset: usize,
 }
 
 impl SearchDoc {
@@ -206,9 +213,21 @@ impl SearchDoc {
         let plain = crate::markdown::plain_text(&post.content);
         let title_lower = post.title.to_lowercase();
         let tags_lower = post.tags.join(" ").to_lowercase();
-        let haystack = format!("{} {} {}", title_lower, tags_lower, plain.to_lowercase());
+        let body_lower = plain.to_lowercase();
+        let mut haystack = String::with_capacity(title_lower.len() + tags_lower.len() + body_lower.len() + 2);
+        haystack.push_str(&title_lower);
+        haystack.push(' ');
+        haystack.push_str(&tags_lower);
+        haystack.push(' ');
+        let body_offset = haystack.len();
+        haystack.push_str(&body_lower);
         Self {
             slug: post.slug.clone(),
+            path: if post.is_page() {
+                format!("/p/{}", post.slug)
+            } else {
+                format!("/post/{}", post.slug)
+            },
             title: post.title.clone(),
             title_lower,
             excerpt: post.excerpt.clone(),
@@ -216,6 +235,7 @@ impl SearchDoc {
             ts: post.sort_ts(),
             plain,
             haystack,
+            body_offset,
         }
     }
 }

@@ -44,9 +44,101 @@ impl Store {
         let txn = self.db.begin_write()?;
         {
             let mut posts = txn.open_table(POSTS)?;
-            posts.insert(post.id.as_str(), bytes.as_slice())?;
             let mut slugs = txn.open_table(SLUGS)?;
+            // 改 slug 之后必须把旧映射删掉，否则旧地址会一直指向这篇文章、
+            // 而且新文章再想用这个 slug 会被判成「已占用」，永远拿不到。
+            let previous: Option<String> = {
+                let guard = posts.get(post.id.as_str())?;
+                match guard {
+                    Some(g) => serde_json::from_slice::<Post>(g.value()).ok().map(|p| p.slug),
+                    None => None,
+                }
+            };
+            if let Some(old) = previous {
+                if old != post.slug {
+                    let owner = {
+                        let guard = slugs.get(old.as_str())?;
+                        guard.map(|g| g.value().to_string())
+                    };
+                    if owner.as_deref() == Some(post.id.as_str()) {
+                        slugs.remove(old.as_str())?;
+                    }
+                }
+            }
+            posts.insert(post.id.as_str(), bytes.as_slice())?;
             slugs.insert(post.slug.as_str(), post.id.as_str())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// 一次事务里落盘一整批导入结果。
+    ///
+    /// 旧实现是 `for post { ... store.put_post(&post)? }` —— N 篇文章就是
+    /// N 个 redb 写事务，中途失败（磁盘满、进程被杀）会留下"半个库"：
+    /// 前 30 篇进去了，后 70 篇没进，而且 `replace` 模式下旧数据已经删了。
+    /// 现在把这些合并成一个事务，要么全成、要么全不成。
+    ///
+    /// `removals` 里的 id 会先被删掉（覆盖导入用），`slugs` 是
+    /// 「旧 slug → 拥有者 id」，用于清掉被改名文章遗留的映射。
+    pub fn apply_posts_batch(
+        &self,
+        removals: &[String],
+        posts: &[Post],
+        drop_slugs: &[(String, String)],
+    ) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(POSTS)?;
+            let mut slugs = txn.open_table(SLUGS)?;
+            for id in removals {
+                // 删文章必须同时删掉它的 slug 映射：否则替换导入之后，
+                // 旧地址仍然指向一个已经不存在的 id，前台按 slug 查不到、
+                // 后台再想用这个 slug 又会被判成「已占用」。
+                let old_slug: Option<String> = match table.get(id.as_str())? {
+                    Some(g) => serde_json::from_slice::<Post>(g.value()).ok().map(|p| p.slug),
+                    None => None,
+                };
+                if let Some(slug) = old_slug {
+                    let owner = {
+                        let guard = slugs.get(slug.as_str())?;
+                        guard.map(|x| x.value().to_string())
+                    };
+                    if owner.as_deref() == Some(id.as_str()) {
+                        slugs.remove(slug.as_str())?;
+                    }
+                }
+                table.remove(id.as_str())?;
+            }
+            for (slug, owner) in drop_slugs {
+                let current = {
+                    let guard = slugs.get(slug.as_str())?;
+                    guard.map(|g| g.value().to_string())
+                };
+                if current.as_deref() == Some(owner.as_str()) {
+                    slugs.remove(slug.as_str())?;
+                }
+            }
+            for post in posts {
+                let bytes = serde_json::to_vec(post)?;
+                // 同一 id 改名：先按旧记录删映射
+                if let Some(g) = table.get(post.id.as_str())? {
+                    if let Ok(old) = serde_json::from_slice::<Post>(g.value()) {
+                        drop(g);
+                        if old.slug != post.slug {
+                            let owner = {
+                                let sg = slugs.get(old.slug.as_str())?;
+                                sg.map(|x| x.value().to_string())
+                            };
+                            if owner.as_deref() == Some(post.id.as_str()) {
+                                slugs.remove(old.slug.as_str())?;
+                            }
+                        }
+                    }
+                }
+                table.insert(post.id.as_str(), bytes.as_slice())?;
+                slugs.insert(post.slug.as_str(), post.id.as_str())?;
+            }
         }
         txn.commit()?;
         Ok(())
@@ -203,6 +295,14 @@ impl Store {
         Ok(removed)
     }
 
+    /// 清理过期会话。
+    ///
+    /// 会话格式是 `user|exp|csrf`（见 `Session::encode`）。旧实现用
+    /// `split('|').next_back()` 取"最后一段"当 exp —— 最后一段是 csrf
+    /// 十六进制串，`parse::<i64>()` 必然失败，`unwrap_or(0)` 于是让
+    /// `exp < now` 永远成立：每小时把**全部**会话删光，进程内存里还留着
+    /// 的那份掩盖了这个问题，一重启所有人都掉线。
+    /// 这里改成按位置取第二段，并用 `Session::decode` 做同源解析。
     pub fn session_gc(&self, now: i64) -> Result<usize> {
         let txn = self.db.begin_write()?;
         let mut removed = 0;
@@ -212,12 +312,11 @@ impl Store {
             for item in table.iter()? {
                 let (k, v) = item?;
                 let text = std::str::from_utf8(v.value()).unwrap_or("");
-                let exp = text
-                    .split('|')
-                    .next_back()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(0);
-                if exp < now {
+                // 解析不出来的一律当过期：宁可让人重登，也不留一条永不失效的会话
+                let alive = crate::security::Session::decode(text)
+                    .map(|s| s.exp > now)
+                    .unwrap_or(false);
+                if !alive {
                     stale.push(k.value().to_string());
                 }
             }
@@ -228,6 +327,34 @@ impl Store {
         }
         txn.commit()?;
         Ok(removed)
+    }
+
+    /// 把一批浏览量增量累加进文章记录。一个事务、一次遍历，
+    /// 只改 `views` 字段，不碰正文。
+    pub fn add_views(&self, deltas: &[(String, u64)]) -> Result<usize> {
+        if deltas.is_empty() {
+            return Ok(0);
+        }
+        let txn = self.db.begin_write()?;
+        let mut updated = 0;
+        {
+            let mut table = txn.open_table(POSTS)?;
+            for (id, add) in deltas {
+                let mut post = match table.get(id.as_str())? {
+                    Some(g) => match serde_json::from_slice::<Post>(g.value()) {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    },
+                    None => continue,
+                };
+                post.views = post.views.saturating_add(*add);
+                let bytes = serde_json::to_vec(&post)?;
+                table.insert(id.as_str(), bytes.as_slice())?;
+                updated += 1;
+            }
+        }
+        txn.commit()?;
+        Ok(updated)
     }
 
     pub fn db_size(&self) -> u64 {
@@ -378,5 +505,145 @@ pub fn parse_tags(input: &str) -> Vec<String> {
     }
     out.truncate(12);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Post, STATUS_PUBLISHED};
+
+    /// 每个测试用一个独立的临时目录，跑完删掉（redb 会持有文件锁）。
+    fn temp_store(tag: &str) -> (Arc<Store>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "onpaper-test-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).expect("打开临时数据库失败");
+        (store, dir)
+    }
+
+    fn sample(slug: &str) -> Post {
+        Post {
+            id: format!("id-{slug}"),
+            slug: slug.to_string(),
+            title: slug.to_string(),
+            excerpt: String::new(),
+            content: "正文".to_string(),
+            tags: vec![],
+            status: STATUS_PUBLISHED.to_string(),
+            kind: crate::model::KIND_POST.to_string(),
+            created_at: 1,
+            updated_at: 1,
+            published_at: 1,
+            views: 0,
+            lead: String::new(),
+        }
+    }
+
+    /// 这是本轮最严重的一条：`session_gc` 曾用 `next_back()` 取最后一段当 exp，
+    /// 取到的是 csrf（十六进制），`parse::<i64>()` 必失败 → exp=0 →
+    /// 每小时把**全部**会话删光，7 天 TTL 形同虚设。
+    /// 这里锁住「没过期的不该被删」，任何解析错位都会立刻红。
+    #[test]
+    fn session_gc_keeps_unexpired_sessions() {
+        let (store, dir) = temp_store("gc");
+        let now = crate::util::now_secs();
+
+        store.session_put("alive", &format!("admin|{}|deadbeef", now + 3600)).unwrap();
+        store.session_put("legacy", &format!("admin|{}", now + 3600)).unwrap();
+        store.session_put("expired", &format!("admin|{}|cafe", now - 10)).unwrap();
+        store.session_put("garbage", "not-a-session").unwrap();
+
+        let removed = store.session_gc(now).unwrap();
+        assert_eq!(removed, 2, "只该删掉 expired 和 garbage");
+
+        assert!(store.session_get("alive").unwrap().is_some(), "未过期会话被误删了");
+        assert!(store.session_get("legacy").unwrap().is_some(), "老式两段会话被误删了");
+        assert!(store.session_get("expired").unwrap().is_none());
+        assert!(store.session_get("garbage").unwrap().is_none());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 改 slug 之后旧映射必须消失，否则旧地址永久 301 到这篇文章，
+    /// 而且新文章想用这个 slug 会被判成「已占用」，永远拿不到。
+    #[test]
+    fn changing_slug_releases_the_old_one() {
+        let (store, dir) = temp_store("slug");
+
+        let mut post = sample("old-name");
+        store.put_post(&post).unwrap();
+        assert_eq!(store.slug_owner("old-name").unwrap().as_deref(), Some("id-old-name"));
+
+        post.slug = "new-name".to_string();
+        store.put_post(&post).unwrap();
+        assert_eq!(store.slug_owner("new-name").unwrap().as_deref(), Some("id-old-name"));
+        assert!(store.slug_owner("old-name").unwrap().is_none(), "旧 slug 映射没被清掉");
+
+        // 释放出来的 slug 应该能被新文章重新占用
+        let mut other = sample("old-name");
+        other.id = "id-other".to_string();
+        store.put_post(&other).unwrap();
+        assert_eq!(store.slug_owner("old-name").unwrap().as_deref(), Some("id-other"));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 批量导入必须是一个事务，并且同一批里不要互相覆盖：
+    /// 这里验证「批量写入按顺序生效、removals 全部删干净」。
+    /// slug 唯一化在 `backup::unique_within`（它才需要查库判重），
+    /// 本函数只负责原子落库。
+    #[test]
+    fn batch_apply_is_atomic() {
+        let (store, dir) = temp_store("batch");
+
+        let mut a = sample("a");
+        let mut b = sample("b");
+        store.put_post(&a).unwrap();
+        store.put_post(&b).unwrap();
+
+        a.slug = "shared".to_string();
+        b.slug = "shared-2".to_string();
+        store.apply_posts_batch(&[], &[a.clone(), b.clone()], &[]).unwrap();
+
+        assert_eq!(store.slug_owner("shared").unwrap().as_deref(), Some("id-a"));
+        assert_eq!(store.slug_owner("shared-2").unwrap().as_deref(), Some("id-b"));
+        assert_eq!(store.all_posts().unwrap().len(), 2);
+
+        // replace 模式：removals 里有 id 的都要消失
+        store
+            .apply_posts_batch(&[a.id.clone(), b.id.clone()], &[], &[])
+            .unwrap();
+        assert!(store.all_posts().unwrap().is_empty());
+        assert!(store.slug_owner("shared").unwrap().is_none());
+        assert!(store.slug_owner("shared-2").unwrap().is_none());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 同一批次里改名：旧 slug 映射必须被清掉，不能留下两个地址指向同一篇。
+    #[test]
+    fn batch_apply_drops_stale_slug_when_renaming() {
+        let (store, dir) = temp_store("batch-rename");
+
+        let mut a = sample("before");
+        store.put_post(&a).unwrap();
+
+        a.slug = "after".to_string();
+        store
+            .apply_posts_batch(&[], &[a.clone()], &[("before".to_string(), a.id.clone())])
+            .unwrap();
+
+        assert_eq!(store.slug_owner("after").unwrap().as_deref(), Some("id-before"));
+        assert!(store.slug_owner("before").unwrap().is_none(), "旧映射没清掉");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 

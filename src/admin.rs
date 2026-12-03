@@ -156,7 +156,9 @@ pub struct ImportQuery {
 
 pub async fn require_admin(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
     let lang = crate::i18n::from_headers(req.headers(), &st.data.load().settings.language);
-    let token = security::cookie_value(req.headers(), SESSION_COOKIE);
+    // 先把令牌复制出来，再改 req：`cookie_str` 借的是 req.headers()，
+    // 借用没结束就 `extensions_mut()` 会撞上借用检查。
+    let token = security::cookie_str(req.headers(), SESSION_COOKIE).map(|t| t.to_string());
     if let Some(token) = token {
         if let Some(session) = st.sessions.get(&token) {
             req.extensions_mut().insert(AdminUser { username: session.user, token });
@@ -176,14 +178,14 @@ pub async fn require_admin(State(st): State<AppState>, mut req: Request, next: N
 /// 所以「在子域写一个自己知道值的 Cookie」这种投毒手法不再成立。
 /// 未登录（登录页自身）→ 退回 Cookie 双提交，这一页还没有会话可用。
 fn csrf_from(st: &AppState, headers: &HeaderMap) -> String {
-    if let Some(token) = security::cookie_value(headers, SESSION_COOKIE) {
-        if let Some(session) = st.sessions.get(&token) {
+    if let Some(token) = security::cookie_str(headers, SESSION_COOKIE) {
+        if let Some(session) = st.sessions.get(token) {
             if !session.csrf.is_empty() {
                 return session.csrf;
             }
         }
     }
-    security::cookie_value(headers, CSRF_COOKIE).unwrap_or_default()
+    security::cookie_str(headers, CSRF_COOKIE).unwrap_or_default().to_string()
 }
 
 fn csrf_ok(st: &AppState, headers: &HeaderMap, token: &str) -> bool {
@@ -317,13 +319,16 @@ pub async fn login_submit(
 
     let mut res = Redirect::to("/admin").into_response();
     let h = res.headers_mut();
+    // 按当前请求判断是否 https：后台刚把站点地址改成 https 时，
+    // 不用等重启就能给 Cookie 带上 Secure
+    let secure = st.is_secure(&headers);
     h.append(
         header::SET_COOKIE,
-        security::cookie_header(SESSION_COOKIE, &token, security::SESSION_TTL, true, st.sessions.secure_cookie),
+        security::cookie_header(SESSION_COOKIE, &token, security::SESSION_TTL, true, secure),
     );
     h.append(
         header::SET_COOKIE,
-        security::cookie_header(CSRF_COOKIE, &csrf, security::SESSION_TTL, false, st.sessions.secure_cookie),
+        security::cookie_header(CSRF_COOKIE, &csrf, security::SESSION_TTL, false, secure),
     );
     res
 }
@@ -748,7 +753,17 @@ pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(
         tracing::warn!(target: "security", "设置保存 CSRF 校验失败");
         return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
     }
-    let mut settings = st.store.settings().ok().flatten().unwrap_or_default();
+    // 读失败必须直接报错：以前 `unwrap_or_default()` 会在读库出错时
+    // 拿一整套默认设置顶上，然后把**默认值**写回库 —— 站点的标题、
+    // 页脚、站点地址全被静默清空，比保存失败严重得多。
+    let mut settings = match st.store.settings() {
+        Ok(Some(s)) => s,
+        Ok(None) => Settings::default(),
+        Err(err) => {
+            tracing::error!("读取设置失败，已拒绝保存以免覆盖: {err:#}");
+            return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "读取当前设置失败，请稍后重试");
+        }
+    };
     // 设置项会进 <title>、meta description 与页脚，长度必须封顶
     settings.title = if form.title.trim().is_empty() {
         settings.title
@@ -763,11 +778,13 @@ pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(
     settings.hero_kicker = limited(&form.hero_kicker, 60);
     settings.hero_title = limited(&form.hero_title, 120);
     settings.per_page = form.per_page.trim().parse::<usize>().unwrap_or(8).clamp(1, 50);
-    // 只认这两种，别的一律回到中文
+    // 八门语言都要能设成站点默认。以前只认 zh / en，
+    // 后台选日语保存后会被静默改回中文——菜单里明明有日语的选项。
     let previous_language = settings.language.clone();
-    settings.language = match form.language.trim() {
-        "en" => "en".to_string(),
-        _ => "zh-CN".to_string(),
+    let requested = form.language.trim();
+    settings.language = match crate::i18n::Lang::from_code(requested) {
+        Some(lang) => lang.code().to_string(),
+        None => "zh-CN".to_string(),
     };
     settings.updated_at = util::now_secs();
 
@@ -780,19 +797,7 @@ pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(
     // 访客的 Cookie 优先级高于站点默认。站长刚改完默认语言却看不到变化，
     // 多半是自己以前点过切换、Cookie 还压着——顺手把这次改动同步到自己身上。
     if previous_language != settings.language {
-        let cookie = if st.cfg.secure {
-            format!(
-                "{}={}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly; Secure",
-                crate::i18n::COOKIE,
-                settings.language
-            )
-        } else {
-            format!(
-                "{}={}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly",
-                crate::i18n::COOKIE,
-                settings.language
-            )
-        };
+        let cookie = crate::i18n::lang_cookie(&settings.language, st.is_secure(&headers));
         if let Ok(value) = HeaderValue::from_str(&cookie) {
             res.headers_mut().append(header::SET_COOKIE, value);
         }
@@ -838,8 +843,13 @@ pub async fn password_save(
         return render::error_page(StatusCode::FORBIDDEN, "表单校验失败");
     }
     let username = auth.username;
-    if form.next.len() < 8 {
+    // 按**字符**判长，不是字节：`len()` 会让 4 个汉字的密码（12 字节）
+    // 轻松通过「至少 8 位」的检查，实际熵远低于要求。
+    if form.next.chars().count() < 8 {
         return render::error_page(StatusCode::BAD_REQUEST, "新密码至少 8 位");
+    }
+    if form.next.chars().count() > 128 {
+        return render::error_page(StatusCode::BAD_REQUEST, "新密码过长（上限 128 字符）");
     }
     if form.next != form.confirm {
         return render::error_page(StatusCode::BAD_REQUEST, "两次输入的新密码不一致");
@@ -920,6 +930,22 @@ pub async fn upload(
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "创建上传目录失败");
         }
         let tmp = dir.join(format!(".{}.part", security::random_hex(8)));
+        // 兜底清理：任何提前 return / panic 都会把这条守卫 drop 掉，
+        // 把还没 rename 成正式文件的半成品删掉。以前「客户端断线」
+        // 被当成正常结束，`.part` 就永久留在磁盘上，越积越多。
+        struct PartGuard {
+            path: std::path::PathBuf,
+            armed: bool,
+        }
+        impl Drop for PartGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+        let mut guard = PartGuard { path: tmp.clone(), armed: true };
+
         let mut file = match tokio::fs::File::create(&tmp).await {
             Ok(f) => f,
             Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "写入文件失败"),
@@ -928,6 +954,10 @@ pub async fn upload(
         let mut head: Vec<u8> = Vec::with_capacity(2048);
         let mut total: u64 = 0;
         let mut too_large = false;
+        // 读取失败（客户端中断、连接被掐）和写盘失败必须区分对待：
+        // 旧代码两种情况都只是 `break`，然后拿一个不完整的文件当成功返回。
+        let mut read_failed = false;
+        let mut write_failed = false;
         loop {
             match field.chunk().await {
                 Ok(Some(chunk)) => {
@@ -941,28 +971,36 @@ pub async fn upload(
                         head.extend_from_slice(&chunk[..take]);
                     }
                     if file.write_all(&chunk).await.is_err() {
+                        write_failed = true;
                         break;
                     }
                 }
                 Ok(None) => break,
-                Err(_) => break,
+                Err(_) => {
+                    read_failed = true;
+                    break;
+                }
             }
         }
-        let _ = file.flush().await;
+        // 落盘失败就别再往下走：先 flush 再看错误，否则可能吞掉延迟写错误
+        let flushed = file.flush().await.is_ok();
         drop(file);
 
         if too_large {
-            let _ = tokio::fs::remove_file(&tmp).await;
             return json_error(StatusCode::PAYLOAD_TOO_LARGE, "文件超过 512MB 上限");
         }
+        if read_failed || write_failed || !flushed {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "上传中断，文件未保存，请重试",
+            );
+        }
         if total == 0 {
-            let _ = tokio::fs::remove_file(&tmp).await;
             continue;
         }
 
         // 按文件头判断真实类型，不信任客户端给的扩展名
         let Some((ext, mime)) = media::sniff(&head) else {
-            let _ = tokio::fs::remove_file(&tmp).await;
             return json_error(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "无法识别的文件类型，支持图片、视频、音频、PDF 与 zip",
@@ -974,16 +1012,16 @@ pub async fn upload(
             || mime == "application/pdf"
             || mime == "application/zip")
         {
-            let _ = tokio::fs::remove_file(&tmp).await;
             return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "不支持的文件类型");
         }
 
         let file_name = format!("{}.{ext}", security::random_hex(8));
         let dest = dir.join(&file_name);
         if tokio::fs::rename(&tmp, &dest).await.is_err() {
-            let _ = tokio::fs::remove_file(&tmp).await;
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "保存文件失败");
         }
+        // 已经改名成正式文件，守卫不要再删了（它盯的是 .part）
+        guard.armed = false;
 
         let (width, height) = if mime.starts_with("image/") {
             // 只读文件头（512KB 足够覆盖 PNG/GIF/WebP 头与 JPEG 的 SOF 段）
@@ -1003,8 +1041,7 @@ pub async fn upload(
                     let _ = tokio::fs::remove_file(&dest).await;
                     return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "图片文件损坏或不完整");
                 }
-            }
-        } else {
+            }        } else {
             (0, 0)
         };
 
@@ -1480,116 +1517,129 @@ pub async fn backup_import(
         return render::error_page(StatusCode::BAD_REQUEST, "压缩包结构异常");
     }
 
-    let mut bundle = match crate::safe::guarded("备份导入", || importer::import_bytes(&name, &bytes)) {
-        Some(Ok(v)) => v,
-        Some(Err(err)) => {
-            return Redirect::to(&format!(
-                "/admin/import?error={}",
-                urlencode(&format!("{err}"))
-            ))
-            .into_response()
-        }
-        None => {
-            return render::error_page(
-                StatusCode::BAD_REQUEST,
-                "备份包解析失败：结构与声明不符，请确认导出文件完整",
-            )
-        }
-    };
-
-    // 压缩包里的图片一起搬进来，并把正文里的相对路径改写掉
-    let uploads = st.cfg.data_dir.join("uploads");
-    let (media_map, media_warnings) = importer::persist_media(&bundle.media, &uploads, &st.media);
-    let media_saved = {
-        let mut seen: std::collections::HashSet<&String> = std::collections::HashSet::new();
-        for url in media_map.values() {
-            seen.insert(url);
-        }
-        seen.len()
-    };
-    importer::rewrite_media_links(&mut bundle.posts, &media_map);
-
-    let mut warnings = bundle.warnings;
-    warnings.extend(media_warnings);
-    // 站点信息（Kite 的 kite.yaml 之类）只带标题 / 描述 / 语言，其余设置不动
-    let meta = bundle.meta.take();
-    if meta.is_some() {
-        warnings.push("站点标题 / 描述 / 语言已按备份更新，可在设置里改回".to_string());
-    }
-    let warning_count = warnings.len();
-    let source = bundle.source.clone();
-
-    // 覆盖导入前先留一份快照，手滑了还能回去
-    if replace {
-        let snapshot_data = st.data.load_full();
-        if let Err(err) = backup::write_snapshot(&st.cfg.data_dir, &snapshot_data, &st.media.list()) {
-            tracing::warn!("覆盖导入前的快照失败: {err:#}");
-        }
-    }
-
-    let data = st.data.load_full();
-    let imported = backup::Imported {
-        posts: bundle.posts,
-        settings: bundle.settings,
-    };
-    match backup::apply(&st.store, &data, imported, replace) {
-        Ok(outcome) => {
-            if let Some(meta) = meta {
-                let mut site = data.settings.clone();
-                if let Some(value) = meta.title {
-                    site.title = value;
-                }
-                if let Some(value) = meta.description {
-                    site.description = value;
-                }
-                if let Some(value) = meta.language {
-                    site.language = value;
-                }
-                if let Err(err) = st.store.save_settings(&site) {
-                    tracing::warn!("导入站点信息失败: {err:#}");
-                }
+    // 解析 + 落库都是纯阻塞活（解压、逐篇解析 Markdown、写 redb 事务），
+    // 直接在 async 上下文里跑会把 2 个 tokio worker 全占住几十秒，
+    // 期间整站不响应。整体移交 blocking 线程池。
+    let st2 = st.clone();
+    let parsed = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
+        let mut bundle = match crate::safe::guarded("备份导入", || importer::import_bytes(&name, &bytes)) {
+            Some(Ok(v)) => v,
+            Some(Err(err)) => return Err((StatusCode::BAD_REQUEST, format!("{err}"))),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "备份包解析失败：结构与声明不符，请确认导出文件完整".to_string(),
+                ))
             }
-            st.reload().await;
-            let mode = if replace { "覆盖" } else { "合并" };
-            let detail = format!(
-                "{source} · {mode}导入完成：新增 {} 篇，更新 {} 篇，跳过 {} 篇，媒体 {} 个{}",
-                outcome.added,
-                outcome.updated,
-                outcome.skipped,
-                media_saved,
-                if warning_count > 0 { format!("，{warning_count} 条提示") } else { String::new() }
-            );
-            let warn_text = warnings
-                .iter()
-                .take(8)
-                .map(|w| {
-                    let mut s: String = w.chars().take(140).collect();
-                    if w.chars().count() > 140 {
-                        s.push('…');
-                    }
-                    s
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let mut url = format!(
-                "/admin/import?ok=1&detail={}&source={}&added={}&updated={}&skipped={}&media={}",
-                urlencode(&detail),
-                urlencode(&source),
-                outcome.added,
-                outcome.updated,
-                outcome.skipped,
-                media_saved
-            );
-            if !warn_text.is_empty() {
-                url.push_str(&format!("&warn={}", urlencode(&warn_text)));
+        };
+
+        // 压缩包里的图片一起搬进来，并把正文里的相对路径改写掉
+        let uploads = st2.cfg.data_dir.join("uploads");
+        let (media_map, media_warnings) = importer::persist_media(&bundle.media, &uploads, &st2.media);
+        let media_saved = {
+            let mut seen: std::collections::HashSet<&String> = std::collections::HashSet::new();
+            for url in media_map.values() {
+                seen.insert(url);
             }
-            Redirect::to(&url).into_response()
+            seen.len()
+        };
+        importer::rewrite_media_links(&mut bundle.posts, &media_map);
+
+        let mut warnings = bundle.warnings;
+        warnings.extend(media_warnings);
+        // 站点信息（Kite 的 kite.yaml 之类）只带标题 / 描述 / 语言，其余设置不动
+        let meta = bundle.meta.take();
+        if meta.is_some() {
+            warnings.push("站点标题 / 描述 / 语言已按备份更新，可在设置里改回".to_string());
+        }
+        let source = bundle.source.clone();
+
+        // 覆盖导入前先留一份快照，手滑了还能回去
+        if replace {
+            let snapshot_data = st2.data.load_full();
+            if let Err(err) = backup::write_snapshot(&st2.cfg.data_dir, &snapshot_data, &st2.media.list()) {
+                tracing::warn!("覆盖导入前的快照失败: {err:#}");
+            }
+        }
+
+        let data = st2.data.load_full();
+        let imported = backup::Imported {
+            posts: bundle.posts,
+            settings: bundle.settings,
+        };
+        let outcome = backup::apply(&st2.store, &data, imported, replace)
+            .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+
+        if let Some(meta) = meta {
+            let mut site = data.settings.clone();
+            if let Some(value) = meta.title {
+                site.title = value;
+            }
+            if let Some(value) = meta.description {
+                site.description = value;
+            }
+            if let Some(value) = meta.language {
+                site.language = value;
+            }
+            if let Err(err) = st2.store.save_settings(&site) {
+                tracing::warn!("导入站点信息失败: {err:#}");
+            }
+        }
+        Ok((outcome, warnings, source, media_saved))
+    })
+    .await;
+
+    let (outcome, warnings, source, media_saved) = match parsed {
+        Ok(Ok(v)) => v,
+        Ok(Err((status, msg))) => {
+            tracing::warn!("导入失败（{status}）: {msg}");
+            if status == StatusCode::BAD_REQUEST {
+                return Redirect::to(&format!("/admin/import?error={}", urlencode(&msg))).into_response();
+            }
+            return render::error_page(status, "导入失败，请查看服务端日志");
         }
         Err(err) => {
-            tracing::error!("导入失败: {err:#}");
-            Redirect::to(&format!("/admin/import?error={}", urlencode("导入失败，请查看服务端日志"))).into_response()
+            tracing::error!("导入任务失败: {err}");
+            return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "导入失败，请查看服务端日志");
         }
+    };
+
+    st.reload().await;
+    let warning_count = warnings.len();
+    let mode = if replace { "覆盖" } else { "合并" };
+    let detail = format!(
+        "{source} · {mode}导入完成：新增 {} 篇，更新 {} 篇，跳过 {} 篇，媒体 {} 个{}",
+        outcome.added,
+        outcome.updated,
+        outcome.skipped,
+        media_saved,
+        if warning_count > 0 { format!("，{warning_count} 条提示") } else { String::new() }
+    );
+    let warn_text = warnings
+        .iter()
+        .take(8)
+        .map(|w| {
+            let mut s: String = w.chars().take(140).collect();
+            if w.chars().count() > 140 {
+                s.push('…');
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut url = format!(
+        "/admin/import?ok=1&detail={}&source={}&added={}&updated={}&skipped={}&media={}",
+        urlencode(&detail),
+        urlencode(&source),
+        outcome.added,
+        outcome.updated,
+        outcome.skipped,
+        media_saved
+    );
+    if !warn_text.is_empty() {
+        url.push_str(&format!("&warn={}", urlencode(&warn_text)));
     }
+    Redirect::to(&url).into_response()
 }
 
 fn urlencode(input: &str) -> String {

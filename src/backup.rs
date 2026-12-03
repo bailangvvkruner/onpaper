@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::archive;
 use crate::media::MediaMeta;
 use crate::model::*;
-use crate::store::{self, Store};
+use crate::store::Store;
 
 pub const FORMAT: &str = "onpaper-backup";
 pub const VERSION: u32 = 1;
@@ -514,20 +514,34 @@ fn split_more_marker(content: &str) -> (String, Option<String>) {
 /* ----------------------------- 落库 ----------------------------- */
 
 /// 把导入结果写进数据库。`replace` 为真时先清空全部内容。
+///
+/// **整个写入在一个 redb 事务里完成**（`Store::apply_posts_batch`）。
+/// 旧实现逐篇 `put_post`：N 篇就是 N 个写事务，中途失败会留下
+/// "半个库"——前半进去了、后半没进，而 `replace` 模式下旧数据已经删了。
+/// 现在要么全成，要么一条都没动。
 pub fn apply(store: &Store, data: &SiteData, imported: Imported, replace: bool) -> Result<Outcome> {
     let mut outcome = Outcome::default();
 
-    if replace {
-        for post in store.all_posts()? {
-            store.delete_post(&post)?;
-        }
-    }
+    // 预先算好「要删谁」「要写什么」「哪些旧 slug 映射要清」，
+    // 计算阶段只读不写，失败也不会留下中间状态。
+    let removals: Vec<String> = if replace {
+        store.all_posts()?.into_iter().map(|p| p.id).collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut posts: Vec<Post> = Vec::with_capacity(imported.posts.len());
+    let mut dropped: Vec<(String, String)> = Vec::new();
+    // 事务内还没有写入的 slug 也需要判重（同一批里两篇同名）
+    let mut reserved: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for post in imported.posts {
         if post.title.trim().is_empty() {
             outcome.skipped += 1;
             continue;
         }
+        let desired = if post.slug.trim().is_empty() { &post.title } else { &post.slug };
+        let base = crate::markdown::slugify(desired);
         let existing = data.by_slug.get(&post.slug).cloned();
         let mut record = post;
         match existing {
@@ -535,18 +549,23 @@ pub fn apply(store: &Store, data: &SiteData, imported: Imported, replace: bool) 
                 record.id = old.id.clone();
                 record.created_at = if old.created_at > 0 { old.created_at } else { record.created_at };
                 record.views = old.views;
-                record.slug = store::unique_slug(store, &old.slug, Some(old.id.as_str()))
-                    .unwrap_or_else(|_| old.slug.clone());
-                store.put_post(&record)?;
+                record.slug = unique_within(store, &base, Some(old.id.as_str()), &reserved)?;
+                if record.slug != old.slug {
+                    dropped.push((old.slug.clone(), old.id.clone()));
+                }
                 outcome.updated += 1;
             }
             _ => {
-                let desired = if record.slug.trim().is_empty() { &record.title } else { &record.slug };
-                record.slug = store::unique_slug(store, desired, None)?;
-                store.put_post(&record)?;
+                record.slug = unique_within(store, &base, None, &reserved)?;
                 outcome.added += 1;
             }
         }
+        reserved.insert(record.slug.clone());
+        posts.push(record);
+    }
+
+    if !posts.is_empty() || !removals.is_empty() {
+        store.apply_posts_batch(&removals, &posts, &dropped)?;
     }
 
     if let Some(settings) = imported.settings {
@@ -554,6 +573,28 @@ pub fn apply(store: &Store, data: &SiteData, imported: Imported, replace: bool) 
         outcome.settings_applied = true;
     }
     Ok(outcome)
+}
+
+/// `store::unique_slug` 的批内版本：除了查库，还要避开本批已经占用的 slug。
+fn unique_within(
+    store: &Store,
+    base: &str,
+    except_id: Option<&str>,
+    reserved: &std::collections::HashSet<String>,
+) -> Result<String> {
+    let mut candidate = base.to_string();
+    let mut n = 1;
+    loop {
+        if !reserved.contains(&candidate) {
+            match store.slug_owner(&candidate)? {
+                None => return Ok(candidate),
+                Some(owner) if Some(owner.as_str()) == except_id => return Ok(candidate),
+                Some(_) => {}
+            }
+        }
+        n += 1;
+        candidate = format!("{base}-{n}");
+    }
 }
 
 /* --------------------------- 自动快照 --------------------------- */

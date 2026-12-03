@@ -1,17 +1,100 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
 use axum::body::Body;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
 use minijinja::{AutoEscape, Environment, UndefinedBehavior};
 
 use crate::AppState;
+
+/* --------------------------- 安全响应头 --------------------------- */
+
+/// 全站 CSP。前后台共用一份：内联脚本与内联样式都已外置，
+/// `style-src` 不需要 `unsafe-inline`。
+pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
+     img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; \
+     connect-src 'self'; object-src 'none'; frame-src 'none'; \
+     worker-src 'none'; manifest-src 'self'; base-uri 'none'; \
+     form-action 'self'; frame-ancestors 'self'";
+
+/// 是否给 Cookie 加 Secure / 响应加 HSTS。启动时定一次，之后只读。
+static SECURE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_secure(secure: bool) {
+    SECURE.store(secure, Ordering::Relaxed);
+}
+
+/// 站点是否以 HTTPS 对外服务（启动配置或后台站点地址）
+#[inline]
+pub fn secure_flag() -> bool {
+    SECURE.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn secure() -> bool {
+    SECURE.load(Ordering::Relaxed)
+}
+
+/// 把文档级安全头直接烘进缓存的响应头模板。
+///
+/// 以前这些头由中间件在**每个**请求上逐个 `insert`：10 次名字哈希 +
+/// 值校验，命中路径 45k req/s 时纯属白烧。缓存页的响应头本来就是
+/// 一次 `HeaderMap::clone`，多拷十个静态头等于零成本。
+fn bake_security_headers(h: &mut HeaderMap, doc: bool) {
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if doc {
+        // 页面正文随语言变化（Cookie），共享缓存必须知道这件事
+        h.insert(
+            header::VARY,
+            HeaderValue::from_static("Accept-Encoding, Cookie"),
+        );
+        // 只给文档加：媒体文件要允许站外引用，否则 RSS 阅读器里的图全裂
+        h.insert(
+            HeaderName::from_static("cross-origin-resource-policy"),
+            HeaderValue::from_static("same-origin"),
+        );
+    }
+    h.insert(
+        HeaderName::from_static("x-permitted-cross-domain-policies"),
+        HeaderValue::from_static("none"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    h.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("geolocation=(), microphone=(), camera=(), payment=()"),
+    );
+    h.insert(
+        HeaderName::from_static("cross-origin-opener-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        HeaderName::from_static("x-dns-prefetch-control"),
+        HeaderValue::from_static("off"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP),
+    );
+    if secure() {
+        h.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
+}
 
 /* ----------------------------- 压缩 ----------------------------- */
 
@@ -155,19 +238,37 @@ impl BuildHasher for FastHash {
 
 pub struct CachedPage {
     pub etag: String,
-    /// ETag 的头部形态只解析一次：命中路径上不再走一遍字符串校验
-    etag_value: HeaderValue,
     pub modified: i64,
+    /// 构建这份页面时站点的数据代际。改稿会 `bump_generation()`，
+    /// 旧代际的页面在 `insert` 时被丢弃 —— 否则「请求在 clear 之前
+    /// 拿到旧数据、渲染完才写回」会把刚发布的新内容覆盖成旧的。
+    gen: u64,
     identity: Bytes,
     br: Bytes,
     gzip: Bytes,
     /// 太小的页面不做预压缩；此时必须回退 identity，否则会声明 gzip 却发原文
     compressed: bool,
-    cache_control: &'static str,
     /// 三种编码下的完整响应头，构造时一次算好。
     /// 命中路径原本要做 4 次 `HeaderMap::insert`（每次哈希 + 值校验 + 可能的扩容），
     /// 现在只做一次 `HeaderMap::clone`（一次分配 + 连续拷贝）。
+    /// 安全头也一并烘进来，省掉中间件每请求十几次插入。
     headers: [HeaderMap; 3],
+    /// 304 的响应头（同样的安全头，但去掉 Content-Type/Content-Encoding）
+    not_modified: HeaderMap,
+}
+
+/// 站点数据代际。每次改稿 / 清缓存 +1，旧代际的页面禁止写回缓存。
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
+}
+
+/// 让所有正在构建中的旧页面失效。必须在重建索引**之前**调用。
+#[inline]
+pub fn bump_generation() -> u64 {
+    GENERATION.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 impl CachedPage {
@@ -192,30 +293,48 @@ impl CachedPage {
         let etag = etag_of(&identity);
         let etag_value = HeaderValue::from_str(&etag)
             .unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
+        let doc = content_type.starts_with("text/html");
         let headers = {
             let build = |encoding: Option<&'static str>| {
-                let mut h = HeaderMap::with_capacity(5);
+                // 6 = Content-Type/ETag/Cache-Control/Vary + X-Content-Type-Options + 其余安全头
+                let mut h = HeaderMap::with_capacity(12);
                 h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
                 h.insert(header::ETAG, etag_value.clone());
                 h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
-                h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                h.insert(
+                    header::VARY,
+                    HeaderValue::from_static(if doc {
+                        "Accept-Encoding, Cookie"
+                    } else {
+                        "Accept-Encoding"
+                    }),
+                );
                 if let Some(e) = encoding {
                     h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(e));
                 }
+                bake_security_headers(&mut h, doc);
                 h
             };
             [build(None), build(Some("br")), build(Some("gzip"))]
         };
+        // 304 不带正文，也不该带 Content-Encoding；安全头照样要有
+        let not_modified = {
+            let mut h = HeaderMap::with_capacity(12);
+            h.insert(header::ETAG, etag_value.clone());
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+            bake_security_headers(&mut h, doc);
+            h
+        };
         Self {
-            etag_value,
             etag,
             modified,
+            gen: generation(),
             identity,
             br,
             gzip,
             compressed,
-            cache_control,
             headers,
+            not_modified,
         }
     }
 
@@ -229,10 +348,7 @@ impl CachedPage {
             if clean == self.etag {
                 let mut res = Response::new(Body::empty());
                 *res.status_mut() = StatusCode::NOT_MODIFIED;
-                let h = res.headers_mut();
-                h.reserve(2);
-                h.insert(header::ETAG, self.etag_value.clone());
-                h.insert(header::CACHE_CONTROL, HeaderValue::from_static(self.cache_control));
+                *res.headers_mut() = self.not_modified.clone();
                 return res;
             }
         }
@@ -377,12 +493,33 @@ impl PageCache {
         self.shard_of(key).map.load().get(key).cloned()
     }
 
+    /// 写回缓存。**旧代际的页面一律丢弃**：一个请求可能在改稿前
+    /// 拿到 `D_old`，渲染完才走到这里；此时新索引已经装好，把它写进去
+    /// 就等于用旧内容覆盖新内容（而且会一直错到下次改稿）。
+    /// 正常情况下 g 与当前代际相同，只多一次原子读。
     pub fn insert(&self, key: String, page: Arc<CachedPage>) {
+        if page.gen != generation() {
+            return;
+        }
         let shard = self.shard_of(&key);
         let _guard = shard.write.lock();
+        // 拿到写锁后再确认一次：等锁期间可能又改过稿
+        if page.gen != generation() {
+            return;
+        }
         let mut next = (**shard.map.load()).clone();
         next.insert(key, page);
         shard.map.store(Arc::new(next));
+    }
+
+    /// 只有代际仍然有效时才写入（预热用：它在 blocking 线程里跑，
+    /// 改稿恰好发生在预热中途时，剩余页面就不要再塞进去了）
+    pub fn insert_if_current(&self, key: String, page: Arc<CachedPage>) -> bool {
+        if page.gen != generation() {
+            return false;
+        }
+        self.insert(key, page);
+        true
     }
 
     pub fn clear(&self) {
@@ -434,6 +571,9 @@ pub struct SearchCache {
     shards: Box<[SearchShard]>,
     /// 只在 put（缓存未命中）时递增，读路径完全不碰它
     seq: AtomicU64,
+    /// 按 key 的构建锁。搜索 miss 要扫全库正文 + 渲染 + 双份压缩，
+    /// 一个热搜词在清缓存后涌进 N 个并发请求时，只该有一个真干活。
+    build_locks: Box<[Mutex<()>]>,
 }
 
 impl SearchCache {
@@ -444,10 +584,12 @@ impl SearchCache {
                 write: Mutex::new(()),
             })
             .collect();
+        let build_locks: Vec<Mutex<()>> = (0..BUILD_LOCKS).map(|_| Mutex::new(())).collect();
         Self {
             cap,
             shards: shards.into_boxed_slice(),
             seq: AtomicU64::new(0),
+            build_locks: build_locks.into_boxed_slice(),
         }
     }
 
@@ -465,15 +607,50 @@ impl SearchCache {
         &self.shards[x & (SEARCH_SHARDS - 1)]
     }
 
+    #[inline]
+    fn build_lock(&self, key: &str) -> &Mutex<()> {
+        let b = key.as_bytes();
+        let mut x = b.len().wrapping_mul(131);
+        for &c in b.iter().take(32) {
+            x = x.wrapping_mul(33).wrapping_add(c as usize);
+        }
+        &self.build_locks[x & (BUILD_LOCKS - 1)]
+    }
+
     /// 命中：完全无锁、O(1)、零原子写。
     pub fn get(&self, key: &str, headers: &HeaderMap) -> Option<Response> {
         let entry = self.shard_of(key).map.load().get(key)?.clone();
         Some(entry.page.respond(headers))
     }
 
+    /// singleflight 构建：同一个词并发只渲染一次。
+    /// 同步阻塞锁，调用方负责放进 `block_in_place`，别占 tokio worker。
+    pub fn get_or_build<F>(&self, key: &str, headers: &HeaderMap, build: F) -> Option<Response>
+    where
+        F: FnOnce() -> Option<Arc<CachedPage>>,
+    {
+        if let Some(res) = self.get(key, headers) {
+            return Some(res);
+        }
+        let _guard = match self.build_lock(key).lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(res) = self.get(key, headers) {
+            return Some(res);
+        }
+        let page = build()?;
+        let res = page.respond(headers);
+        self.put(key.to_string(), page);
+        Some(res)
+    }
+
     /// 写入只锁一个分片（1/16 的表），淘汰也只在这一片里做。
     /// 片内约 `cap/16` 项，扫描成本可忽略，而且只在 miss 时发生。
     pub fn put(&self, key: String, page: Arc<CachedPage>) {
+        if page.gen != generation() {
+            return;
+        }
         let shard = self.shard_of(&key);
         let _guard = match shard.write.lock() {
             Ok(g) => g,
@@ -796,13 +973,30 @@ pub fn cached(
     headers: &HeaderMap,
     build: impl FnOnce() -> Result<(String, i64, &'static str)>,
 ) -> Response {
+    cached_typed(st, key, headers, "", build)
+}
+
+/// 同 `cached`，但允许指定 Content-Type（RSS / sitemap 这类非 HTML 响应）；
+/// 传空串表示按 HTML 处理。
+pub fn cached_typed(
+    st: &AppState,
+    key: &str,
+    headers: &HeaderMap,
+    content_type: &'static str,
+    build: impl FnOnce() -> Result<(String, i64, &'static str)>,
+) -> Response {
     if let Some(res) = st.cache.get(key, headers) {
         return res;
     }
     let built = tokio::task::block_in_place(|| {
         st.cache.get_or_build(key, headers, || match build() {
             Ok((html, modified, cache_control)) => {
-                Some(Arc::new(CachedPage::new(html, modified, cache_control)))
+                let page = if content_type.is_empty() {
+                    CachedPage::new(html, modified, cache_control)
+                } else {
+                    CachedPage::typed(html, modified, cache_control, content_type)
+                };
+                Some(Arc::new(page))
             }
             Err(err) => {
                 tracing::error!("渲染失败 {key}: {err:#}");
@@ -824,15 +1018,27 @@ pub fn cache_sync(
     key: &str,
     build: impl FnOnce() -> Result<(String, i64, &'static str)>,
 ) {
+    cache_sync_typed(cache, key, "", build)
+}
+
+/// 同上，允许指定 Content-Type（RSS / sitemap 预热用）。
+pub fn cache_sync_typed(
+    cache: &PageCache,
+    key: &str,
+    content_type: &'static str,
+    build: impl FnOnce() -> Result<(String, i64, &'static str)>,
+) {
     if cache.peek(key).is_some() {
         return;
     }
     match build() {
         Ok((html, modified, cache_control)) => {
-            cache.insert(
-                key.to_string(),
-                Arc::new(CachedPage::new(html, modified, cache_control)),
-            );
+            let page = if content_type.is_empty() {
+                CachedPage::new(html, modified, cache_control)
+            } else {
+                CachedPage::typed(html, modified, cache_control, content_type)
+            };
+            cache.insert(key.to_string(), Arc::new(page));
         }
         Err(err) => tracing::error!("预热渲染失败 {key}: {err:#}"),
     }
@@ -1002,11 +1208,62 @@ mod tests {
             let res = page.respond(&accept(enc));
             let h = res.headers();
             assert_eq!(h.get(header::CONTENT_TYPE).unwrap(), "text/html; charset=utf-8");
-            assert_eq!(h.get(header::VARY).unwrap(), "Accept-Encoding");
+            // HTML 页面正文随语言变化（Cookie），Vary 必须带上 Cookie
+            assert_eq!(h.get(header::VARY).unwrap(), "Accept-Encoding, Cookie");
             assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "public, max-age=60");
             assert!(h.get(header::ETAG).is_some());
             assert_eq!(h.get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap()), expect);
+            // 安全头已经烘进模板：命中路径不再依赖中间件逐个 insert
+            assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+            assert_eq!(h.get(header::X_FRAME_OPTIONS).unwrap(), "SAMEORIGIN");
+            assert!(h.get(header::CONTENT_SECURITY_POLICY).is_some());
         }
+    }
+
+    /// 非 HTML（RSS / sitemap）的 Vary 只该有 Accept-Encoding：
+    /// 它们不随 Cookie 变，多写一个 Cookie 会让 CDN 白白分叉。
+    #[test]
+    fn non_html_vary_omits_cookie() {
+        let page = CachedPage::typed(
+            "<rss/>".repeat(300),
+            0,
+            "public, max-age=600",
+            "application/rss+xml; charset=utf-8",
+        );
+        let res = page.respond(&accept("gzip"));
+        assert_eq!(res.headers().get(header::VARY).unwrap(), "Accept-Encoding");
+        // 安全头照样要有
+        assert!(res.headers().get(header::X_FRAME_OPTIONS).is_some());
+    }
+
+    /// 旧代际的页面绝不能写回缓存：改稿前拿到的数据渲染完时，
+    /// 新索引可能已经装好了，写进去就是把新内容覆盖成旧的。
+    #[test]
+    fn stale_generation_never_lands_in_cache() {
+        let cache = PageCache::new();
+        let stale_gen = generation();
+        let page = Arc::new(CachedPage::new("<p>旧内容</p>".to_string(), 0, "public, max-age=60"));
+        // 先放入当前代际，确认能命中
+        cache.insert("post:x".to_string(), page.clone());
+        assert!(cache.peek("post:x").is_some());
+
+        // 换代际后，同代际的新页能进，旧代际的进不来
+        bump_generation();
+        let mut old_page = CachedPage::new("<p>更旧</p>".to_string(), 0, "public, max-age=60");
+        old_page.gen = stale_gen;
+        cache.insert("post:y".to_string(), Arc::new(old_page));
+        assert!(cache.peek("post:y").is_none(), "旧代际的页面被写进了缓存");
+
+        let fresh = Arc::new(CachedPage::new("<p>新内容</p>".to_string(), 0, "public, max-age=60"));
+        cache.insert("post:z".to_string(), fresh);
+        assert!(cache.peek("post:z").is_some());
+
+        // 搜索缓存同样受代际约束
+        let sc = SearchCache::new(64);
+        let mut stale = CachedPage::new("<p>旧搜索</p>".to_string(), 0, "no-store");
+        stale.gen = stale_gen;
+        sc.put("q:zh:旧".to_string(), Arc::new(stale));
+        assert_eq!(sc.len(), 0);
     }
 
     /// q 值是「偏好」，不是「出现过」。旧实现只要出现过 br 就选 br，

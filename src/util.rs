@@ -4,23 +4,45 @@ pub fn now_secs() -> i64 {
     Utc::now().timestamp()
 }
 
-#[allow(dead_code)]
+/// 只给测试用的临时目录名提供唯一后缀
+#[cfg(test)]
 pub fn now_millis() -> i64 {
     Utc::now().timestamp_millis()
 }
 
-fn offset() -> FixedOffset {
-    FixedOffset::east_opt(8 * 3600).unwrap()
+/// 站点时区偏移（秒）。默认 +8（中文站点），其余语言按各自
+/// 最常用的时区取一个固定偏移。
+///
+/// 以前**所有**语言都硬编码 `+8`：日语站的「1 月 1 日 00:30」会被
+/// 显示成 12 月 31 日，俄语站更是差 11 小时，跨年那几天整年的归档
+/// 都会错位。完整 tzdata 太重，这里按语言给一组常见偏移就够——
+/// 博客日期只精确到天，半小时级误差无感。
+fn offset_secs(lang: crate::i18n::Lang) -> i32 {
+    use crate::i18n::Lang;
+    match lang {
+        Lang::Zh => 8 * 3600,
+        Lang::Ja => 9 * 3600,
+        Lang::Ko => 9 * 3600,
+        Lang::En => 0,          // UTC，英文站读者遍布全球，取中性值
+        Lang::Es => 1 * 3600,   // 马德里
+        Lang::Fr => 1 * 3600,   // 巴黎
+        Lang::De => 1 * 3600,   // 柏林
+        Lang::Ru => 3 * 3600,   // 莫斯科
+    }
 }
 
-fn local(ts: i64) -> DateTime<FixedOffset> {
+fn offset(lang: crate::i18n::Lang) -> FixedOffset {
+    FixedOffset::east_opt(offset_secs(lang)).unwrap_or_else(|| FixedOffset::east_opt(0).unwrap())
+}
+
+fn local(ts: i64, lang: crate::i18n::Lang) -> DateTime<FixedOffset> {
     let dt = Utc.timestamp_opt(ts, 0).single().unwrap_or_else(|| Utc.timestamp_opt(0, 0).unwrap());
-    dt.with_timezone(&offset())
+    dt.with_timezone(&offset(lang))
 }
 
 /// 2026 年 11 月 28 日
 pub fn fmt_date_zh(ts: i64) -> String {
-    let d = local(ts);
+    let d = local(ts, crate::i18n::Lang::Zh);
     format!("{} 年 {} 月 {} 日", d.format("%Y"), d.format("%-m"), d.format("%-d"))
 }
 
@@ -60,7 +82,7 @@ fn month_name(lang: crate::i18n::Lang, m0: u32) -> &'static str {
 /// 法语「1 décembre 2026」、德语「1. Dezember 2026」、俄语「1 декабря 2026」。
 pub fn fmt_date(ts: i64, lang: crate::i18n::Lang) -> String {
     use chrono::Datelike;
-    let d = local(ts);
+    let d = local(ts, lang);
     let (y, m, day) = (d.year(), d.month(), d.day());
     match lang {
         crate::i18n::Lang::Zh => fmt_date_zh(ts),
@@ -77,28 +99,36 @@ pub fn fmt_date(ts: i64, lang: crate::i18n::Lang) -> String {
 
 /// 2026-11-28
 pub fn fmt_iso(ts: i64) -> String {
-    local(ts).format("%Y-%m-%d").to_string()
+    local(ts, crate::i18n::Lang::Zh).format("%Y-%m-%d").to_string()
 }
 
 /// 11/28
 pub fn fmt_short(ts: i64) -> String {
-    local(ts).format("%m/%d").to_string()
+    local(ts, crate::i18n::Lang::Zh).format("%m/%d").to_string()
 }
 
 /// 2026-11-28 14:03
 pub fn fmt_datetime(ts: i64) -> String {
-    local(ts).format("%Y-%m-%d %H:%M").to_string()
+    local(ts, crate::i18n::Lang::Zh).format("%Y-%m-%d %H:%M").to_string()
 }
 
 /// 2026-11-28T14:03:05+08:00
 #[allow(dead_code)]
 pub fn fmt_rfc3339(ts: i64) -> String {
-    local(ts).to_rfc3339()
+    local(ts, crate::i18n::Lang::Zh).to_rfc3339()
 }
 
+#[allow(dead_code)]
 pub fn year_of(ts: i64) -> i32 {
     use chrono::Datelike;
-    local(ts).year()
+    local(ts, crate::i18n::Lang::Zh).year()
+}
+
+/// 按界面语言取年份：归档分组必须用访客看到的时区，
+/// 否则跨年那几天「2026 年」下面会出现 12 月 31 日的文章。
+pub fn year_of_lang(ts: i64, lang: crate::i18n::Lang) -> i32 {
+    use chrono::Datelike;
+    local(ts, lang).year()
 }
 
 pub fn human_size(bytes: u64) -> String {

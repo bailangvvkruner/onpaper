@@ -19,7 +19,7 @@
   <div class="post-list">
     {% for hit in hits %}
     <article class="post-card">
-      <a class="post-card-link" href="/post/{{ hit.slug }}">
+      <a class="post-card-link" href="{{ hit.path }}">
         <div class="post-card-meta"><span>{{ hit.date_text }}</span></div>
         <h2 class="post-card-title">{{ hit.title }}</h2>
         <p class="post-card-excerpt">{{ hit.snippet }}</p>

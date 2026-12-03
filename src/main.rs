@@ -70,6 +70,10 @@ pub struct Inner {
     pub login: Arc<guard::LoginGuard>,
     pub shield: Arc<guard::Shield>,
     pub views: Arc<views::ViewCounter>,
+    /// `base_url()` 的缓存：稳态下只做一次原子装载（Arc 克隆），零分配。
+    /// 只在启动与改稿后重算（`refresh_base_url`），不在请求路径上。
+    /// 用 `String` 而不是 `str`：`ArcSwap` 的 `RefCnt` 要求 `Sized`。
+    pub base_url_cell: Arc<ArcSwap<String>>,
     pub started: Instant,
 }
 
@@ -97,9 +101,13 @@ impl AppState {
     }
 
     fn reload_blocking(&self) {
+        // 先换代际，再换索引：正在构建的旧页面会在 insert 时被丢掉，
+        // 不会把「改稿前拿到的数据」持久写回缓存覆盖新内容。
+        render::bump_generation();
         match store::load_site(&self.store) {
             Ok(data) => {
                 self.data.store(Arc::new(data));
+                self.refresh_base_url();
                 self.cache.clear();
                 // 搜索页是独立的有界 LRU，改稿后不清就会一直吐旧结果到重启。
                 self.search.clear();
@@ -117,13 +125,82 @@ impl AppState {
     /// 优先级：后台「站点地址」→ 环境变量 ONPAPER_BASE_URL → 空。
     /// 为空时 RSS / Sitemap 一律输出站内相对路径，宁可少一点绝对链接，
     /// 也不把服务器信息带出去。
-    pub fn base_url(&self) -> String {
+    ///
+    /// 返回 `Arc<String>`：克隆一次只是一条原子加，热路径零分配。
+    /// 值在启动与每次改稿时算好放进 `base_url_cell`（见 `refresh_base_url`）。
+    #[inline]
+    pub fn base_url(&self) -> Arc<String> {
+        self.base_url_cell.load_full()
+    }
+
+    /// 重算对外地址。只在启动和改稿后调用，不在请求路径上。
+    fn refresh_base_url(&self) {
         let data = self.data.load();
-        let configured = data.settings.base_url.trim().trim_end_matches('/');
-        if !configured.is_empty() {
-            return configured.to_string();
+        let configured = data.settings.base_url.trim();
+        let raw = if !configured.is_empty() {
+            configured
+        } else {
+            self.cfg.base_url.trim()
+        };
+        let origin = origin_of(raw);
+        // 后台把地址改成 https 之后，缓存里的安全头要立刻带上 HSTS
+        render::set_secure(self.cfg.secure || origin.starts_with("https://"));
+        self.base_url_cell.store(Arc::new(origin));
+    }
+
+    /// 当前请求是否走 HTTPS。
+    ///
+    /// 以前只看启动时算出来的 `cfg.secure`：后台把「站点地址」改成
+    /// `https://…` 之后，Cookie 的 `Secure` 和 HSTS 都要等重启才生效——
+    /// 中间这段时间的会话 Cookie 会明文发出去。
+    /// 现在按请求判断：环境变量开启 → 后台配了 https → 反代声明了
+    /// `X-Forwarded-Proto: https`（仅在信任反代时）三者取或。
+    #[inline]
+    pub fn is_secure(&self, headers: &axum::http::HeaderMap) -> bool {
+        if self.cfg.secure || render::secure_flag() {
+            return true;
         }
-        self.cfg.base_url.trim().trim_end_matches('/').to_string()
+        let base = self.base_url();
+        if base.starts_with("https://") {
+            return true;
+        }
+        if self.cfg.trust_proxy {
+            if let Some(proto) = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+                return proto.trim().eq_ignore_ascii_case("https");
+            }
+        }
+        false
+    }
+}
+
+/// 只保留 `scheme://host[:port]`。
+///
+/// 路由全部挂在根路径（`/post/{slug}`、`/sitemap.xml` …）。后台一旦填了
+/// `https://example.com/blog`，旧代码会把 RSS 里写成
+/// `https://example.com/blog/post/x`、robots 里写成
+/// `Sitemap: https://example.com/blog/sitemap.xml` —— 这两条在根挂载下
+/// 全是 404。这里统一剥掉路径，让绝对链接永远指向真实存在的路由。
+fn origin_of(raw: &str) -> String {
+    let t = raw.trim().trim_end_matches('/');
+    if t.is_empty() {
+        return String::new();
+    }
+    match t.find("://") {
+        Some(idx) => {
+            let after = &t[idx + 3..];
+            match after.find('/') {
+                Some(p) => {
+                    tracing::warn!(
+                        "站点地址带了路径 {t}：路由都挂在根路径，绝对链接已按 {} 生成",
+                        &t[..idx + 3 + p]
+                    );
+                    t[..idx + 3 + p].to_string()
+                }
+                None => t.to_string(),
+            }
+        }
+        // 没写协议：交给后台的 sanitize_base_url 补 https://
+        None => t.to_string(),
     }
 }
 
@@ -229,6 +306,8 @@ async fn run() -> anyhow::Result<()> {
     let media_index = Arc::new(media::MediaIndex::load(&data_dir));
     // HTTPS 也可能由反向代理终止，此时 base_url 为空也要能给 Cookie 加 Secure
     let secure = env_flag("ONPAPER_SECURE") || base_url.starts_with("https://");
+    // 缓存页的响应头在构造时就要知道要不要加 HSTS，这里先定下来
+    render::set_secure(secure);
 
     let state = AppState(Arc::new(Inner {
         cfg: Arc::new(Config {
@@ -256,8 +335,11 @@ async fn run() -> anyhow::Result<()> {
             env_or("ONPAPER_RATE_ASSETS", "2400").parse().unwrap_or(2400),
         ),
         views: Arc::new(views::ViewCounter::new()),
+        base_url_cell: Arc::new(ArcSwap::from_pointee(String::new())),
         started: Instant::now(),
     }));
+    // 首次算对外地址；之后每次改稿在 reload_blocking 里重算
+    state.refresh_base_url();
 
     // 后台任务：每小时清理过期会话 + 登录失败计数
     {
@@ -270,6 +352,36 @@ async fn run() -> anyhow::Result<()> {
                 state.login.gc();
                 if removed > 0 {
                     tracing::info!("清理过期会话 {removed} 条");
+                }
+            }
+        });
+    }
+
+    // 后台任务：每 5 分钟把内存里的浏览量增量写回数据库。
+    // 以前浏览量只活在进程内存里，重启就归零、卡片恒显 0；
+    // 现在定期落盘，写回后再把已落盘的增量从内存扣掉（见 ViewCounter::settle）。
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(300));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let snapshot = state.views.snapshot();
+                if snapshot.is_empty() {
+                    continue;
+                }
+                let store = state.store.clone();
+                let batch = snapshot.clone();
+                match tokio::task::spawn_blocking(move || store.add_views(&batch)).await {
+                    Ok(Ok(n)) => {
+                        state.views.settle(&snapshot);
+                        if n > 0 {
+                            tracing::debug!("浏览量已落盘 {n} 篇");
+                        }
+                    }
+                    Ok(Err(err)) => tracing::warn!("浏览量落盘失败: {err:#}"),
+                    Err(err) => tracing::warn!("浏览量落盘任务失败: {err}"),
                 }
             }
         });
@@ -372,7 +484,7 @@ async fn run() -> anyhow::Result<()> {
         .layer(middleware::from_fn_with_state(state.clone(), security_headers))
         // 最外层：被限速拦下的请求连模板渲染、安全头拼装的成本都不用付
         .layer(middleware::from_fn_with_state(state.clone(), guard::shield_middleware))
-        .with_state(state);
+        .with_state(state.clone());
 
     // 监听套接字上设 TCP_NODELAY，accept 出来的每条连接都会继承。
     // 一个页面要发十几个小响应，开着 Nagle 每个都得等对端 ACK 才发下一段——
@@ -412,6 +524,13 @@ async fn run() -> anyhow::Result<()> {
     .await?;
 
     tracing::info!("服务已优雅退出");
+    // 退出前把剩在内存里的浏览量落盘，避免最后几分钟的计数白丢
+    let snapshot = state.views.snapshot();
+    if !snapshot.is_empty() {
+        if let Err(err) = state.store.add_views(&snapshot) {
+            tracing::warn!("退出前落盘浏览量失败: {err:#}");
+        }
+    }
     Ok(())
 }
 
@@ -434,7 +553,14 @@ async fn shutdown_signal() {
     tracing::info!("收到退出信号，正在停止接收新请求");
 }
 
-/// 统一安全响应头 + 服务端耗时
+/// 统一安全响应头 + 服务端耗时。
+///
+/// **稳态命中路径上这里几乎不做事**：缓存页在构造时已经把整套安全头
+/// 烘进了响应头模板（见 `render::bake_security_headers`），中间件只做
+/// 一次 `contains_key` 就放行。以前是每个请求 10 次 `insert`
+/// （名字哈希 + 值校验），45k req/s 下纯属白烧。
+/// 只有未缓存的响应（404、/views/{id}、/healthz、后台、上传文件、
+/// 静态资源）才走下面那段补全逻辑。
 async fn security_headers(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: Request,
@@ -446,63 +572,57 @@ async fn security_headers(
     let mut res = next.run(req).await;
 
     let headers = res.headers_mut();
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    if !lean {
-        // 页面正文随语言变化（Cookie / Accept-Language），共享缓存必须知道这件事，
-        // 否则 CDN 上中文页会被喂给英文用户
-        if headers
-            .get(header::CONTENT_TYPE)
-            .map(|ct| ct.as_bytes().starts_with(b"text/html"))
-            .unwrap_or(false)
-        {
+    let baked = headers.contains_key(header::X_CONTENT_TYPE_OPTIONS);
+    if !baked {
+        headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        if !lean {
+            if headers
+                .get(header::CONTENT_TYPE)
+                .map(|ct| ct.as_bytes().starts_with(b"text/html"))
+                .unwrap_or(false)
+            {
+                headers.insert(
+                    header::VARY,
+                    HeaderValue::from_static("Accept-Encoding, Cookie"),
+                );
+                headers.insert(
+                    HeaderName::from_static("cross-origin-resource-policy"),
+                    HeaderValue::from_static("same-origin"),
+                );
+            }
             headers.insert(
-                header::VARY,
-                HeaderValue::from_static("Accept-Encoding, Cookie"),
+                HeaderName::from_static("x-permitted-cross-domain-policies"),
+                HeaderValue::from_static("none"),
             );
-            // 只给文档加：媒体文件要允许站外引用（RSS 阅读器、图床），
-            // 加了 same-origin 会把热链和订阅里的图一起挡掉
+            headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
             headers.insert(
-                HeaderName::from_static("cross-origin-resource-policy"),
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("strict-origin-when-cross-origin"),
+            );
+            headers.insert(
+                HeaderName::from_static("permissions-policy"),
+                HeaderValue::from_static("geolocation=(), microphone=(), camera=(), payment=()"),
+            );
+            headers.insert(
+                HeaderName::from_static("cross-origin-opener-policy"),
                 HeaderValue::from_static("same-origin"),
             );
-        }
-        headers.insert(
-            HeaderName::from_static("x-permitted-cross-domain-policies"),
-            HeaderValue::from_static("none"),
-        );
-        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
-        headers.insert(
-            header::REFERRER_POLICY,
-            HeaderValue::from_static("strict-origin-when-cross-origin"),
-        );
-        headers.insert(
-            HeaderName::from_static("permissions-policy"),
-            HeaderValue::from_static("geolocation=(), microphone=(), camera=(), payment=()"),
-        );
-        headers.insert(
-            HeaderName::from_static("cross-origin-opener-policy"),
-            HeaderValue::from_static("same-origin"),
-        );
-        headers.insert(
-            HeaderName::from_static("x-dns-prefetch-control"),
-            HeaderValue::from_static("off"),
-        );
-        // 前台与后台统一收紧：内联脚本与内联样式都已外置，
-        // style-src 也不再需要 unsafe-inline（模板里的行内 style 已换成 class）
-        if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
             headers.insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(
-                    "default-src 'self'; script-src 'self'; style-src 'self'; \
-                     img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; \
-                     connect-src 'self'; object-src 'none'; frame-src 'none'; \
-                     worker-src 'none'; manifest-src 'self'; base-uri 'none'; \
-                     form-action 'self'; frame-ancestors 'self'",
-                ),
+                HeaderName::from_static("x-dns-prefetch-control"),
+                HeaderValue::from_static("off"),
             );
+            // 上传文件的 SVG 自己带一份更严的 CSP，别覆盖掉
+            if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+                headers.insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(render::CSP),
+                );
+            }
         }
     }
-    if state.cfg.secure {
+    // 缓存页自己带了 HSTS；未缓存的响应在这里补。
+    // 用 render::secure_flag() 而不是 cfg.secure：后台改成 https 后立刻生效。
+    if render::secure_flag() && !headers.contains_key(header::STRICT_TRANSPORT_SECURITY) {
         headers.insert(
             header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=31536000; includeSubDomains"),

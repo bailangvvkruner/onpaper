@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{anyhow, Result};
 use argon2::password_hash::SaltString;
@@ -40,15 +40,25 @@ pub fn random_hex(bytes: usize) -> String {
 
 /* ----------------------------- Cookie ----------------------------- */
 
-pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+/// 从 Cookie 头里取一个值。
+///
+/// 返回 `&str` 而不是 `String`：这条路径每个请求都走一次（会话 +
+/// CSRF + 语言，最多三次），每次都 `to_string()` 就是三次白白的分配。
+/// 借用的生命周期跟着 `headers`，调用方本来就在同一个函数里用它。
+pub fn cookie_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in raw.split(';') {
         let part = part.trim();
         if let Some(rest) = part.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
-            return Some(rest.to_string());
+            return Some(rest);
         }
     }
     None
+}
+
+/// 需要独立字符串时用这个（会话令牌要存进 extensions，得 owned）
+pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    cookie_str(headers, name).map(|s| s.to_string())
 }
 
 pub fn cookie_header(name: &str, value: &str, max_age: i64, http_only: bool, secure: bool) -> HeaderValue {
@@ -106,7 +116,11 @@ impl Session {
     }
 
     /// 第三段是后加的：老会话没有，解析成空串，调用方会回退到旧的双提交校验。
-    fn decode(text: &str) -> Option<Session> {
+    ///
+    /// `pub` 是为了让 `store::session_gc` 用同一套解析：它以前自己
+    /// `split('|').next_back()` 取 exp，取到的是 csrf，结果把全部会话删光。
+    /// 两处解析必须只有一份实现，不然下次加字段又会漏。
+    pub fn decode(text: &str) -> Option<Session> {
         let mut parts = text.split('|');
         let user = parts.next()?.to_string();
         let exp: i64 = parts.next()?.parse().ok()?;
@@ -119,12 +133,50 @@ impl Session {
 pub struct SessionStore {
     store: Arc<Store>,
     cache: RwLock<HashMap<String, Session>>,
+    /// 已注销 / 被踢下线的令牌。
+    ///
+    /// `get()` 在缓存未命中时会回落数据库并无条件回填。注销与改密的
+    /// 顺序是「先删缓存 → 再删库」，中间任何一个并发的 `get()` 只要
+    /// 读到了还没删掉的库记录，就会把这条会话重新塞回缓存 —— 结果是
+    /// 注销不生效、改密也踢不掉人，直到下次重启。
+    /// 把作废的令牌记在这里，回填前先查一下，就堵住了这条窗口。
+    /// 只存有上限的最近若干条，防止被刷爆内存。
+    revoked: Mutex<VecDeque<String>>,
+    /// 仅作为启动配置的兜底；实际是否带 Secure 由请求上下文判断
+    /// （见 `AppState::is_secure`），这样后台改 https 后不必重启。
+    #[allow(dead_code)]
     pub secure_cookie: bool,
 }
 
+/// 作废令牌的保留条数。注销/改密是低频操作，1024 条足够覆盖
+/// 「删库到回填」之间的并发窗口，再多也只是白占内存。
+const REVOKED_CAP: usize = 1024;
+
 impl SessionStore {
     pub fn new(store: Arc<Store>, secure_cookie: bool) -> Arc<Self> {
-        Arc::new(Self { store, cache: RwLock::new(HashMap::new()), secure_cookie })
+        Arc::new(Self {
+            store,
+            cache: RwLock::new(HashMap::new()),
+            revoked: Mutex::new(VecDeque::new()),
+            secure_cookie,
+        })
+    }
+
+    /// 记一笔作废令牌（有上限的环形队列，满了丢最老的）
+    fn revoke(&self, token: &str) {
+        if let Ok(mut list) = self.revoked.lock() {
+            if list.len() >= REVOKED_CAP {
+                list.pop_front();
+            }
+            list.push_back(token.to_string());
+        }
+    }
+
+    fn is_revoked(&self, token: &str) -> bool {
+        self.revoked
+            .lock()
+            .map(|list| list.iter().any(|t| t == token))
+            .unwrap_or(false)
     }
 
     pub fn create(&self, user: &str) -> Result<String> {
@@ -157,19 +209,28 @@ impl SessionStore {
                 }
             }
         }
-        // 缓存未命中：回落数据库（多进程或重启后会走到这里）
+        // 缓存未命中：回落数据库（多进程或重启后会走到这里）。
+        // 回填之前必须先看做废表：注销是「删缓存 → 删库」，这中间
+        // 并发进来的请求可能刚到读库这一步，它会把已注销的会话写回缓存。
         let text = self.store.session_get(token).ok().flatten()?;
         let session = Session::decode(&text)?;
-        if session.exp <= crate::util::now_secs() {
+        if session.exp <= crate::util::now_secs() || self.is_revoked(token) {
             return None;
         }
         if let Ok(mut cache) = self.cache.write() {
+            // 等锁期间可能刚被注销，写之前再确认一次
+            if self.is_revoked(token) {
+                return None;
+            }
             cache.insert(token.to_string(), session.clone());
         }
         Some(session)
     }
 
     pub fn destroy(&self, token: &str) {
+        // 顺序很重要：先记作废，再删缓存，最后删库。
+        // 记作废放在最前面，保证任何读到旧库记录的请求都无法回填。
+        self.revoke(token);
         if let Ok(mut cache) = self.cache.write() {
             cache.remove(token);
         }
@@ -178,6 +239,19 @@ impl SessionStore {
 
     /// 踢掉某个账号的其它会话（改密码后调用）
     pub fn destroy_user(&self, user: &str, except: Option<&str>) {
+        let victims: Vec<String> = match self.cache.read() {
+            Ok(cache) => cache
+                .iter()
+                .filter(|(token, session)| {
+                    session.user == user && Some(token.as_str()) != except
+                })
+                .map(|(token, _)| token.clone())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        for token in &victims {
+            self.revoke(token);
+        }
         if let Ok(mut cache) = self.cache.write() {
             cache.retain(|token, session| {
                 session.user != user || Some(token.as_str()) == except

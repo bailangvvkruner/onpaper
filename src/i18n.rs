@@ -110,6 +110,19 @@ impl Lang {
 /// 语言选择的 Cookie 名
 pub const COOKIE: &str = "op_lang";
 
+/// 语言 Cookie 的 `Set-Cookie` 值。
+///
+/// 只记 **1 年**而不是十年：语言偏好是「这一阵子想用哪种语言」，
+/// 不是账号属性；写死了之后用户换了设备/口味还得手动清 Cookie。
+/// 一年足够长，也不会让偏好永久粘住。
+pub fn lang_cookie(code: &str, secure: bool) -> String {
+    if secure {
+        format!("{COOKIE}={code}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly; Secure")
+    } else {
+        format!("{COOKIE}={code}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly")
+    }
+}
+
 tokio::task_local! {
     /// 当前请求的界面语言。中间件进来时设一次，渲染时直接读，
     /// 不必让每个 handler 都把语言一路传下去。
@@ -150,8 +163,9 @@ impl Lang {
 
 /// Cookie 优先，其次是站点默认语言，最后中文。
 pub fn from_headers(headers: &HeaderMap, site_default: &str) -> Lang {
-    if let Some(raw) = crate::security::cookie_value(headers, COOKIE) {
-        if let Some(lang) = Lang::from_code(&raw) {
+    // 借用而非分配：这是每个请求都要走一次的路径
+    if let Some(raw) = crate::security::cookie_str(headers, COOKIE) {
+        if let Some(lang) = Lang::from_code(raw) {
             return lang;
         }
     }
