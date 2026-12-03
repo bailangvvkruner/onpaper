@@ -326,7 +326,8 @@ fn is_kite_static_site(names: &[String]) -> bool {
     }
     names.iter().any(|n| {
         let n = n.as_str();
-        n.starts_with("posts/") && n.ends_with("/index.html")
+        // Kite 不同版本把归档页放在 posts/ 或 archives/ 下，两种都要认。
+        (n.starts_with("posts/") || n.starts_with("archives/")) && n.ends_with("/index.html")
     })
 }
 
@@ -373,13 +374,15 @@ fn import_kite_static(files: &[(String, Vec<u8>)], _names: &[String]) -> Result<
         }
     }
 
-    // 遍历所有 posts/<id>/index.html
+    // 遍历所有 posts/<id>/index.html 或 archives/<id>/index.html
     for (key, content) in files {
         let lower = key.to_ascii_lowercase();
-        if !(lower.starts_with("posts/") && lower.ends_with("/index.html")) {
+        let article = (lower.starts_with("posts/") || lower.starts_with("archives/"))
+            && lower.ends_with("/index.html");
+        if !article {
             continue;
         }
-        // 只取 posts/<id>/index.html 这一层，跳过更深的分页
+        // 只取 <id>/index.html 这一层，跳过更深的分页
         let depth = lower.matches('/').count();
         if depth != 2 {
             continue;
@@ -1664,6 +1667,31 @@ mod tests {
         // 站点信息来自首页
         let meta = bundle.meta.as_ref().expect("站点信息");
         assert_eq!(meta.title.as_deref(), Some("我的站"));
+    }
+
+    /// 用户实际备份包用的是 `archives/<id>/index.html`，不是 `posts/`。
+    /// 只认后者时整包会被判成「没有可导入的文章」——这里锁死两种布局都支持。
+    #[test]
+    fn imports_kite_static_archives_layout() {
+        let article = r#"<!DOCTYPE html><html lang="zh-CN"><head>
+<meta property="og:title" content="归档文章">
+<meta property="article:published_time" content="2026-06-27T09:45:40Z">
+</head><body><div class="prose-almanac"><p>归档正文</p></div></body></html>"#;
+        let index = r#"[{"url":"/archives/019f0876-3e66-779a-b02c-db82da029451/",
+            "title":"归档文章","date":"2026-06-27T09:45:40Z","text":"归档正文"}]"#;
+        let zip = archive::zip_write(&[
+            ("index.html".to_string(), b"<html><head></head><body></body></html>".to_vec()),
+            ("plugins/search/index.json".to_string(), index.as_bytes().to_vec()),
+            (
+                "archives/019f0876-3e66-779a-b02c-db82da029451/index.html".to_string(),
+                article.as_bytes().to_vec(),
+            ),
+        ]).unwrap();
+        let bundle = import_bytes("kite-archives.zip", &zip).unwrap();
+        assert_eq!(bundle.source, "Kite 静态导出");
+        assert_eq!(bundle.posts.len(), 1, "archives/ 布局也必须认出来");
+        assert_eq!(bundle.posts[0].title, "归档文章");
+        assert!(bundle.posts[0].content.contains("归档正文"));
     }
 
     /// 中文正文里逐字节找 `</div>`：`html[i..]` 落在汉字中间会 panic。
