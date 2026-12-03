@@ -1,0 +1,15 @@
+# 只对 musl target 生效：从 Rust 1.71 起 `*-linux-musl` 默认动态链接 musl
+# （`ldd` 会显示 `/lib/ld-musl-x86_64.so.1`），产物仍然依赖运行时的 loader。
+# 打开 crt-static 后才是真正自包含的单文件。
+#
+# 为什么按 target 写而不是 ENV RUSTFLAGS：全局 RUSTFLAGS 会把 proc-macro
+# 也静态链 musl，而 musl target 不支持 proc-macro 需要的 dylib crate type，
+# 一构建就报 "cannot produce proc-macro for ..."。
+#
+# 服务器（Debian，gnu target）不受影响：这条规则只匹配 musl。
+# 不要给 gnu target 加 crt-static —— 静态链 glibc 会直接链接失败。
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static"]

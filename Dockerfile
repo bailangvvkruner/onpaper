@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 
 # ---------- 构建阶段 ----------
-# Alpine 版 rust 镜像的默认 target 就是 x86_64-unknown-linux-musl，
-# 产物是**完全静态**的二进制（ldd 显示 not a dynamic executable），
-# 所以运行阶段不需要任何 libc / libgcc，镜像能压到 ~20MB。
+# rust:alpine 的默认 target 是 x86_64-unknown-linux-musl。配合
+# .cargo/config.toml 里的 +crt-static，产物是**自包含的静态二进制**，
+# 运行阶段不需要任何 libc / libgcc，镜像能压到 ~20MB。
 ARG RUST_VERSION=1.100
 FROM rust:${RUST_VERSION}-alpine AS builder
 
@@ -12,15 +12,14 @@ FROM rust:${RUST_VERSION}-alpine AS builder
 # 不需要 zlib/openssl。
 RUN apk add --no-cache musl-dev gcc file
 
-# **必须显式打开 crt-static**：从 Rust 1.71 起 `*-linux-musl` 默认是
-# 动态链接 musl（`ldd` 会显示 `/lib/ld-musl-x86_64.so.1`），产物仍然依赖
-# 运行时的 loader。加上这个特性后才是真正自包含的单文件，镜像我才能
-# 说「没有任何动态依赖」。
-# 只在这里设，不写进 .cargo/config.toml —— 服务器是 gnu target，
-# 带 +crt-static 去静态链 glibc 会直接链接失败。
-ENV RUSTFLAGS="-C target-feature=+crt-static"
-
 WORKDIR /build
+
+# 真正自包含的静态二进制靠 .cargo/config.toml 里的
+# `[target.x86_64-unknown-linux-musl] rustflags = +crt-static`。
+# **不能**改成全局 ENV RUSTFLAGS：那会连 proc-macro 一起静态链 musl，
+# 而 musl target 不支持 proc-macro 需要的 dylib crate type，直接报
+# "cannot produce proc-macro for ..."。
+COPY .cargo/config.toml ./.cargo/config.toml
 
 # 先只拷贝清单，用空 main 把依赖编译好并缓存成一层。
 # 之后改业务代码只会重编本 crate，重建镜像快很多。
