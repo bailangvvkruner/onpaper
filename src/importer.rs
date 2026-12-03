@@ -163,6 +163,10 @@ fn import_zip(bytes: &[u8]) -> Result<Bundle> {
     let names: Vec<String> = files.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
     let source = if names.iter().any(|n| n.ends_with("kite.yaml") || n.ends_with("kite.yml")) {
         "Kite"
+    } else if is_kite_static_site(&names) {
+        // Kite 的「导出站点」：只有构建产物（`posts/<id>/index.html`），
+        // 没有 kite.yaml、也没有 .md 源码。内容只能从 HTML 里捞。
+        "Kite 静态导出"
     } else if names.iter().any(|n| n.ends_with("config.toml") || n.ends_with("hugo.toml") || n.ends_with("config.yaml")) {
         "Hugo"
     } else if names.iter().any(|n| n.contains("source/_posts/")) {
@@ -176,6 +180,11 @@ fn import_zip(bytes: &[u8]) -> Result<Bundle> {
     } else {
         "Markdown 压缩包"
     };
+
+    // Kite 静态导出走另一条完全不同的解析路径（HTML → Markdown）
+    if source == "Kite 静态导出" {
+        return import_kite_static(&files, &names);
+    }
 
     let mut bundle = Bundle::new(source);
     let mut total_media = 0usize;
@@ -297,6 +306,305 @@ fn is_image_key(lower: &str) -> bool {
 fn is_kite_page(key: &str) -> bool {
     let lower = key.replace('\\', "/").to_ascii_lowercase();
     lower.starts_with("content/pages/") || lower.contains("/content/pages/")
+}
+
+/* ---------------------- Kite「导出站点」的静态包 ---------------------- */
+
+/// 判断是不是 Kite 的静态导出包（只有 HTML，没有源码）。
+///
+/// 特征：存在 `posts/<id>/index.html`、且**没有** `kite.yaml` / `content/`。
+/// 单看 `posts/` 会和「纸上」的 JSON 包撞车，所以必须同时确认没有源码目录。
+fn is_kite_static_site(names: &[String]) -> bool {
+    let has_kite_yaml = names.iter().any(|n| n.ends_with("kite.yaml") || n.ends_with("kite.yml"));
+    if has_kite_yaml {
+        return false;
+    }
+    // 有 .md 源码说明是项目备份，走原来的 Markdown 路径
+    let has_sources = names.iter().any(|n| n.ends_with(".md") && n.contains("content/"));
+    if has_sources {
+        return false;
+    }
+    names.iter().any(|n| {
+        let n = n.as_str();
+        n.starts_with("posts/") && n.ends_with("/index.html")
+    })
+}
+
+/// 从一个 Kite 静态导出包里捞出文章。
+///
+/// Kite 的静态页把正文完整写在 `<div class="prose-almanac">` 里，
+/// 元信息（标题 / 摘要 / 时间）在 `<meta property="og:...">` 与 JSON-LD 里。
+/// 图片是外链（`https://...jpg`），不需要搬运。
+fn import_kite_static(files: &[(String, Vec<u8>)], _names: &[String]) -> Result<Bundle> {
+    let mut bundle = Bundle::new("Kite 静态导出");
+    let mut seen_urls: HashMap<String, usize> = HashMap::new();
+
+    // 站点信息：根目录的 index.html 里有 og:site_name 与 <html lang>
+    for (key, content) in files {
+        let lower = key.to_ascii_lowercase();
+        if lower == "index.html" || lower.ends_with("/index.html") && lower.matches('/').count() == 0 {
+            let html = String::from_utf8_lossy(content);
+            if let Some(meta) = parse_kite_static_site(&html) {
+                bundle.meta = Some(meta);
+            }
+            break;
+        }
+    }
+
+    // 搜索索引里有标题、日期和摘要，先建一张 url -> 元信息 的表。
+    // 它比 HTML 里的 og: 标签更稳（后者依赖模板，前者是 Kite 自己的数据）。
+    let mut index: HashMap<String, (String, String, String)> = HashMap::new();
+    if let Some((_, content)) = files
+        .iter()
+        .find(|(k, _)| k.to_ascii_lowercase() == "plugins/search/index.json")
+    {
+        if let Ok(items) = serde_json::from_slice::<Vec<Value>>(content) {
+            for item in items {
+                let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if url.is_empty() {
+                    continue;
+                }
+                let norm = normalize_kite_url(url);
+                let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let date = item.get("date").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                index.insert(norm, (title, date, text));
+            }
+        }
+    }
+
+    // 遍历所有 posts/<id>/index.html
+    for (key, content) in files {
+        let lower = key.to_ascii_lowercase();
+        if !(lower.starts_with("posts/") && lower.ends_with("/index.html")) {
+            continue;
+        }
+        // 只取 posts/<id>/index.html 这一层，跳过更深的分页
+        let depth = lower.matches('/').count();
+        if depth != 2 {
+            continue;
+        }
+        let html = String::from_utf8_lossy(content);
+        let Some((title, body_html, published, modified, _author)) = extract_kite_article(&html) else {
+            bundle.warnings.push(format!("{key}：没找到正文，已跳过"));
+            continue;
+        };
+        let url = format!("/{}", lower.trim_end_matches("index.html"));
+        let norm = normalize_kite_url(&url);
+
+        let (idx_title, _idx_date, idx_text) = index
+            .get(&norm)
+            .cloned()
+            .unwrap_or_default();
+
+        let title = if !title.trim().is_empty() {
+            title
+        } else if !idx_title.trim().is_empty() {
+            idx_title
+        } else {
+            continue;
+        };
+
+        let mut content_md = smart::html_to_md(&body_html);
+        content_md = smart::normalize_markdown(&content_md);
+        if content_md.trim().is_empty() {
+            // 正文是空的（Kite 里可能是纯外链卡片），退回搜索索引里的纯文本
+            if idx_text.trim().is_empty() {
+                bundle.warnings.push(format!("{key}：正文为空，已跳过"));
+                continue;
+            }
+            content_md = idx_text.clone();
+        }
+
+        let mut post = Post {
+            id: crate::store::new_id(),
+            slug: String::new(),
+            title: title.trim().to_string(),
+            excerpt: String::new(),
+            content: content_md,
+            tags: Vec::new(),
+            created_at: published.unwrap_or_else(util::now_secs),
+            updated_at: modified.or(published).unwrap_or_else(util::now_secs),
+            published_at: published.unwrap_or(0),
+            status: STATUS_PUBLISHED.to_string(),
+            kind: KIND_POST.to_string(),
+            views: 0,
+            lead: String::new(),
+        };
+        if post.published_at == 0 {
+            post.published_at = post.created_at;
+        }
+        // 摘要优先用 Kite 搜索索引里那段（它就是 og:description 的截断版），
+        // 比从正文重新抠更贴近原作者写的描述。
+        if post.excerpt.trim().is_empty() {
+            let plain = crate::markdown::plain_text(&post.content);
+            let brief = if idx_text.trim().is_empty() {
+                crate::markdown::excerpt_from(&plain, 90)
+            } else {
+                crate::markdown::excerpt_from(&idx_text, 90)
+            };
+            post.excerpt = brief;
+        }
+
+        // 用 id 段做 slug 稳定；重名时后面 make_unique 会补 -2
+        let id_seg = key
+            .replace('\\', "/")
+            .trim_end_matches("/index.html")
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        post.slug = if id_seg.is_empty() { String::new() } else { id_seg };
+        // 同一个 URL 出现多次（分页副本）只保留第一次
+        if seen_urls.contains_key(&norm) {
+            continue;
+        }
+        seen_urls.insert(norm, 1);
+
+        if prepare_post(&mut post, key) {
+            bundle.posts.push(post);
+        }
+    }
+
+    if bundle.posts.is_empty() {
+        return Err(anyhow!(
+            "这个压缩包是 Kite 的静态站点导出，但没能从 HTML 里解析出文章。\
+             请确认包内有 posts/<id>/index.html"
+        ));
+    }
+    // 按时间倒序，导入后列表顺序就是对的
+    bundle.posts.sort_by(|a, b| b.sort_ts().cmp(&a.sort_ts()));
+    Ok(bundle)
+}
+
+/// `/posts/019f.../` 与 `/posts/019f.../index.html` 归一成同一个键
+fn normalize_kite_url(url: &str) -> String {
+    let u = url.trim().trim_end_matches("index.html");
+    let u = u.trim_end_matches('/');
+    u.to_ascii_lowercase()
+}
+
+/// 从 Kite 的首页 HTML 里取站点标题 / 描述 / 语言
+fn parse_kite_static_site(html: &str) -> Option<SiteMeta> {
+    let mut meta = SiteMeta::default();
+    meta.title = meta_content(html, "og:site_name");
+    meta.description = meta_content(html, "description");
+    if let Some(lang) = html
+        .split("<html")
+        .nth(1)
+        .and_then(|s| s.split('>').next())
+        .and_then(|attrs| attrs.split("lang=\"").nth(1))
+        .and_then(|s| s.split('"').next())
+    {
+        let l = lang.to_ascii_lowercase();
+        meta.language = Some(if l.starts_with("zh") { "zh-CN".to_string() } else { "en".to_string() });
+    }
+    if meta.title.is_none() && meta.description.is_none() && meta.language.is_none() {
+        return None;
+    }
+    Some(meta)
+}
+
+/// 取 `<meta property="og:xxx" content="...">` 或 `<meta name="xxx" content="...">`
+fn meta_content(html: &str, key: &str) -> Option<String> {
+    // 两种顺序都试：name/property 在前，或者 content 在前
+    for pat in [format!("property=\"{key}\""), format!("name=\"{key}\"")] {
+        if let Some(pos) = html.find(&pat) {
+            let tail = &html[pos..];
+            let tag_end = tail.find('>')?;
+            let tag = &tail[..tag_end];
+            if let Some(cpos) = tag.find("content=\"") {
+                let rest = &tag[cpos + 9..];
+                if let Some(end) = rest.find('"') {
+                    let v = rest[..end].trim();
+                    if !v.is_empty() {
+                        return Some(html_unescape_light(v));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 只解最常见的几个实体，够用于标题/描述
+fn html_unescape_light(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#43;", "+")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&nbsp;", " ")
+}
+
+/// 从一篇 Kite 静态文章页里抽出 (标题, 正文 HTML, 发布时间, 修改时间, 作者)
+fn extract_kite_article(html: &str) -> Option<(String, String, Option<i64>, Option<i64>, String)> {
+    // 正文容器。注意 `class="prose-almanac"` 的位置在 `<div ` **之后**，
+    // 配平扫描必须从 `<div` 本身开始，否则 depth 永远是 0、找不到结束标签。
+    let class_at = html.find("class=\"prose-almanac\"")?;
+    let div_open = html[..class_at].rfind("<div")?;
+    let body_start = html[class_at..].find('>')? + class_at + 1;
+    let body_end = match_closing_div(html, div_open)?;
+    if body_end <= body_start {
+        return None;
+    }
+    let body_html = html[body_start..body_end].to_string();
+
+    let title = meta_content(html, "og:title")
+        .or_else(|| {
+            let t = html.split("<title>").nth(1)?.split("</title>").next()?;
+            Some(t.split('·').next().unwrap_or(t).trim().to_string())
+        })
+        .unwrap_or_default();
+
+    let published = meta_content(html, "article:published_time").and_then(|s| parse_rfc3339(&s));
+    let modified = meta_content(html, "article:modified_time").and_then(|s| parse_rfc3339(&s));
+    let author = meta_content(html, "author").unwrap_or_default();
+
+    Some((title, body_html, published, modified, author))
+}
+
+/// 从 `open_at`（指向 `<div class="prose-almanac"`）开始，找到与之配平的 `</div>` 之后的位置。
+///
+/// **必须按字节扫描**：正文是中文，`html[i..]` 一旦落在多字节字符中间就会
+/// panic（`byte index ... is not a char boundary`）。这里只用 `as_bytes()`
+/// 做前缀匹配，切片只发生在确认过是 ASCII 标签的位置。
+fn match_closing_div(html: &str, open_at: usize) -> Option<usize> {
+    const OPEN: &[u8] = b"<div";
+    const CLOSE: &[u8] = b"</div>";
+    let bytes = html.as_bytes();
+    let mut depth = 0i32;
+    let mut i = open_at;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(OPEN) {
+            // `<div` 后面必须是空白或 `>`，避免误匹配 `<divider`
+            match bytes.get(i + 4) {
+                Some(&b) if b == b' ' || b == b'>' || b == b'\n' || b == b'\t' || b == b'\r' => {
+                    depth += 1;
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        } else if bytes[i..].starts_with(CLOSE) {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+            i += CLOSE.len();
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 解析 `2026-06-27T09:45:40Z` / `...+08:00`
+fn parse_rfc3339(s: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(s.trim())
+        .ok()
+        .map(|d| d.timestamp())
 }
 
 /// Kite 把一篇文章和它的图片放在同一个目录，正文里只写文件名。
@@ -1306,6 +1614,69 @@ mod tests {
     }
 
     const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, b'I', b'H', b'D', b'R'];
+
+    /// Kite 的「导出站点」只有 HTML 构建产物，没有 kite.yaml 也没有 .md。
+    /// 以前会落到「Markdown 压缩包」分支 → 一篇都认不出来 → 报
+    /// 「压缩包里没有找到可导入的文章」。
+    #[test]
+    fn imports_kite_static_site_html() {
+        let article = r#"<!DOCTYPE html><html lang="zh-CN"><head>
+<title>PVE直通高阶命令 · 我的站</title>
+<meta property="og:title" content="PVE直通高阶命令">
+<meta property="og:site_name" content="我的站">
+<meta name="description" content="站点描述">
+<meta property="article:published_time" content="2026-06-27T09:45:40Z">
+<meta property="article:modified_time" content="2026-10-13T14:31:56Z">
+</head><body>
+<div class="prose-almanac">
+<h3 id="x">1.查看磁盘信息</h3>
+<pre><code>lsblk
+</code></pre>
+<p>输入 <code>n</code> 回车，新建分区。中文正文必须能正确切分。</p>
+</div>
+<nav>上一篇 / 下一篇</nav>
+</body></html>"#;
+        let home = r#"<!DOCTYPE html><html lang="zh-CN"><head>
+<meta property="og:site_name" content="我的站"><meta name="description" content="站点描述">
+</head><body><div class="prose-almanac">占位</div></body></html>"#;
+        let index = r#"[{"url":"/posts/019f0876-3e66-779a-b02c-db82da029451/",
+            "title":"PVE直通高阶命令","date":"2026-06-27T09:45:40Z",
+            "text":"输入 n 回车，新建分区。中文正文必须能正确切分。"}]"#;
+        let zip = archive::zip_write(&[
+            ("index.html".to_string(), home.as_bytes().to_vec()),
+            ("plugins/search/index.json".to_string(), index.as_bytes().to_vec()),
+            (
+                "posts/019f0876-3e66-779a-b02c-db82da029451/index.html".to_string(),
+                article.as_bytes().to_vec(),
+            ),
+        ])
+        .unwrap();
+        let bundle = import_bytes("kite-export.zip", &zip).unwrap();
+        assert_eq!(bundle.source, "Kite 静态导出");
+        assert_eq!(bundle.posts.len(), 1, "应该认出 1 篇");
+        let p = &bundle.posts[0];
+        assert_eq!(p.title, "PVE直通高阶命令");
+        assert!(p.content.contains("lsblk"), "代码块要保留：{}", p.content);
+        assert!(p.content.contains("中文正文必须能正确切分"));
+        // 发布时间来自 og:published_time
+        assert_eq!(p.published_at, 1782553540, "2026-06-27T09:45:40Z");
+        assert!(p.updated_at > p.published_at, "modified 应晚于 published");
+        // 站点信息来自首页
+        let meta = bundle.meta.as_ref().expect("站点信息");
+        assert_eq!(meta.title.as_deref(), Some("我的站"));
+    }
+
+    /// 中文正文里逐字节找 `</div>`：`html[i..]` 落在汉字中间会 panic。
+    /// 这条曾经真实触发过（`byte index 25906 is not a char boundary`）。
+    #[test]
+    fn closing_div_scan_survives_multibyte_text() {
+        let body = "中文正文".repeat(500);
+        let html = format!("<div class=\"prose-almanac\">{body}</div><p>后面</p>");
+        let class_at = html.find("class=\"prose-almanac\"").unwrap();
+        let div_open = html[..class_at].rfind("<div").unwrap();
+        let end = super::match_closing_div(&html, div_open).expect("必须找到结束标签");
+        assert!(html[div_open..end].ends_with("中文正文"), "切在汉字中间了");
+    }
 
     #[test]
     fn imports_kite_project_and_drops_secrets() {

@@ -21,13 +21,16 @@ cargo build --release
 
 echo "== 2/5 安装文件到 $APP_DIR =="
 install -d "$APP_DIR/templates" "$APP_DIR/assets"
-install -m755 target/release/onpaper /usr/local/bin/onpaper
 cp -r templates/. "$APP_DIR/templates/"
 cp -r assets/. "$APP_DIR/assets/"
 
 echo "== 3/5 创建运行用户与数据目录 =="
 id -u "$SERVICE_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
 install -d -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
+# 程序与静态资源归运行用户所有：后台「设置 → 程序更新」要原子替换它们。
+# 放在 /usr/local/bin 且属 root 的话，非 root 服务装不上更新包。
+install -m755 -o "$SERVICE_USER" -g "$SERVICE_USER" target/release/onpaper "$APP_DIR/onpaper"
+chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR"
 
 echo "== 4/5 写入 systemd 单元 =="
 cat >/etc/systemd/system/onpaper.service <<EOF
@@ -45,14 +48,16 @@ Environment=ONPAPER_DATA=$DATA_DIR
 Environment=ONPAPER_BASE_URL=$DOMAIN
 Environment=ONPAPER_WORKERS=$(nproc)
 Environment=RUST_LOG=onpaper=info
-ExecStart=/usr/local/bin/onpaper
+# 后台安装更新后优雅退出，由下面的 Restart=always 拉起新版本
+Environment=ONPAPER_AUTO_RESTART=1
+ExecStart=$APP_DIR/onpaper
 Restart=always
 RestartSec=2
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=$DATA_DIR
+ReadWritePaths=$DATA_DIR $APP_DIR
 LimitNOFILE=65535
 
 [Install]

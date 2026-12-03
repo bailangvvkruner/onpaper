@@ -3,9 +3,11 @@
 #   docker compose up -d --build
 #   打开 http://localhost:8080
 #
-# 首次启动会随机生成管理员密码，写在容器的 /data/initial-admin.txt，
-# 同时打印在 `docker compose logs` 里（搜「初始密码」）。
-# 想固定账号密码，复制 .env.example 为 .env 后填写，再 docker compose up -d
+# 管理员账号默认 admin / admin（用户要求的可预期默认值），首次启动会把
+# 账号与密码写进 /data/initial-admin.txt。**公网部署请立刻改密码**：
+# 复制 .env.example 为 .env，设置 ONPAPER_ADMIN_PASS 后 docker compose up -d。
+# 已有数据库想一次性切回默认口令：临时加 ONPAPER_RESET_ADMIN_PASS=1 启动一次，
+# 然后务必移除该变量。
 
 services:
   onpaper:
@@ -21,13 +23,16 @@ services:
     environment:
       # 首次启动时创建管理员用；库里已存在账号后这两项不再生效
       ONPAPER_ADMIN_USER: "${ONPAPER_ADMIN_USER:-admin}"
-      # 刻意不设默认值：留空时程序随机生成密码并写入 /data/initial-admin.txt。
-      # 写死 admin 等于「部署完就被接管」——扫描器第一件事就是试 admin/admin。
+      # 不填就是 admin。公网部署请务必在 .env 里覆盖成强密码。
       ONPAPER_ADMIN_PASS: "${ONPAPER_ADMIN_PASS:-}"
+      # 一次性把已有账号的密码重置为上面这个口令；用完必须从 .env 里删掉。
+      ONPAPER_RESET_ADMIN_PASS: "${ONPAPER_RESET_ADMIN_PASS:-0}"
       # 站点对外地址，影响 RSS / sitemap / 分享链接
       ONPAPER_BASE_URL: "${ONPAPER_BASE_URL:-http://localhost:8080}"
       # 工作线程数，建议等于可用 CPU 核数
       ONPAPER_WORKERS: "${ONPAPER_WORKERS:-2}"
+      # 后台装完更新后优雅退出，由 restart: unless-stopped 拉起新版本
+      ONPAPER_AUTO_RESTART: "${ONPAPER_AUTO_RESTART:-1}"
       # 放在 Nginx / Caddy 后面时改成 1，才会信任 X-Forwarded-For
       ONPAPER_TRUST_PROXY: "${ONPAPER_TRUST_PROXY:-0}"
       TZ: "${TZ:-Asia/Shanghai}"

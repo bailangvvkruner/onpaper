@@ -673,4 +673,131 @@
       });
     }
   }
+
+  /* ---------------- 程序更新（设置页） ----------------
+     文案全部由服务端经 t() 写进 data-*，避免英文界面漏出中文。 */
+  var updatePanel = document.getElementById('update-panel');
+  if (updatePanel) {
+    var labels = document.getElementById('update-i18n');
+    function u(key) {
+      return labels ? labels.getAttribute('data-' + key) || '' : '';
+    }
+    var msg = document.getElementById('update-msg');
+    var checkBtn = document.getElementById('update-check');
+    var downloadBtn = document.getElementById('update-download');
+    var installBtn = document.getElementById('update-install');
+    var rollbackBtn = document.getElementById('update-rollback');
+    var discardBtn = document.getElementById('update-discard');
+    var uploadForm = document.getElementById('update-upload-form');
+    var foundVersion = '';
+
+    function say(text, ok) {
+      if (!msg) return;
+      msg.textContent = text;
+      msg.className = 'notice ' + (ok ? 'ok' : 'error');
+      msg.hidden = false;
+    }
+    function readJson(res) {
+      return res.json().then(function (j) {
+        if (!res.ok) throw new Error(j.error || u('fail'));
+        return j;
+      });
+    }
+    function post(path, extra) {
+      var body = '_csrf=' + encodeURIComponent(csrfToken());
+      if (extra) body += '&' + extra;
+      return fetch(path, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          'X-CSRF-Token': csrfToken()
+        },
+        body: body
+      }).then(readJson);
+    }
+    function busy(btn, on, restore) {
+      if (!btn) return;
+      if (on) {
+        btn.setAttribute('data-restore', btn.textContent);
+        btn.textContent = btn.getAttribute('data-busy') || btn.textContent;
+        btn.disabled = true;
+      } else {
+        btn.textContent = restore || btn.getAttribute('data-restore') || btn.textContent;
+        btn.disabled = false;
+      }
+    }
+    function reloadSoon() {
+      window.setTimeout(function () { window.location.reload(); }, 600);
+    }
+
+    if (checkBtn) checkBtn.addEventListener('click', function () {
+      var btn = this;
+      busy(btn, true);
+      fetch('/admin/settings/update/check', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-CSRF-Token': csrfToken() }
+      }).then(readJson).then(function (j) {
+        foundVersion = j.version;
+        say(j.newer ? u('new') + ' v' + j.version : u('latest'), true);
+        if (downloadBtn) downloadBtn.disabled = !j.newer;
+      }).catch(function (err) {
+        say(err.message, false);
+      }).then(function () { busy(btn, false); });
+    });
+
+    if (downloadBtn) downloadBtn.addEventListener('click', function () {
+      if (!foundVersion) return;
+      var btn = this;
+      busy(btn, true);
+      post('/admin/settings/update/download', 'version=' + encodeURIComponent(foundVersion))
+        .then(function () { say(u('saved'), true); reloadSoon(); })
+        .catch(function (err) { say(err.message, false); busy(btn, false); });
+    });
+
+    if (uploadForm) uploadForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var btn = this.querySelector('button[type="submit"]');
+      var data = new FormData(this);
+      busy(btn, true);
+      fetch('/admin/settings/update/upload', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-CSRF-Token': csrfToken() },
+        body: data
+      }).then(readJson).then(function () {
+        say(u('saved'), true);
+        reloadSoon();
+      }).catch(function (err) {
+        say(err.message, false);
+        busy(btn, false, btn.getAttribute('data-label'));
+      });
+    });
+
+    if (installBtn) installBtn.addEventListener('click', function () {
+      if (!window.confirm(u('confirm-install'))) return;
+      var btn = this;
+      busy(btn, true);
+      post('/admin/settings/update/install').then(function () {
+        say(u('ok'), true);
+        reloadSoon();
+      }).catch(function (err) { say(err.message, false); busy(btn, false); });
+    });
+
+    if (rollbackBtn) rollbackBtn.addEventListener('click', function () {
+      if (!window.confirm(u('confirm-rollback'))) return;
+      var btn = this;
+      busy(btn, true);
+      post('/admin/settings/update/rollback').then(function () {
+        say(u('ok'), true);
+        reloadSoon();
+      }).catch(function (err) { say(err.message, false); busy(btn, false); });
+    });
+
+    if (discardBtn) discardBtn.addEventListener('click', function () {
+      post('/admin/settings/update/discard').then(reloadSoon)
+        .catch(function (err) { say(err.message, false); });
+    });
+  }
 })();

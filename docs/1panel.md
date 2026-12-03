@@ -73,7 +73,7 @@ docker exec onpaper cat /data/initial-admin.txt
 
 ```
 admin
-815b21b74082
+admin
 ```
 
 用这个账号登录 `http://你的IP:8080/admin`，**第一件事去「设置 → 修改密码」改掉**。
@@ -194,6 +194,31 @@ docker pull ghcr.io/q815881722/onpaper:latest
 docker stop onpaper && docker rm onpaper
 docker run -d --name onpaper ...   # 参数同上，数据卷 /opt/onpaper/data 会保留
 ```
+
+**方式三**（后台自更新，v0.4.5 起）：后台「设置 → 程序更新」。
+
+- **检查新版本**：从 GitHub Release 读最新版本号；有新版本时点「下载官方更新包」。
+- **上传并校验**：也可自己构建后打成 zip 上传。包里只允许
+  `VERSION` / `onpaper[.exe]` / `templates/**` / `assets/**`，绝不执行包内代码，
+  也不会覆盖 `data/` 里的文章、数据库和会话。
+- **安装更新**：自动备份当前版本到 `data/.updates/backup/`，原子替换模板与资源，
+  然后优雅退出，由 `restart: unless-stopped` 拉起新版本（compose 已配好
+  `ONPAPER_AUTO_RESTART=1`）。
+- **回滚**：装错版本时一键恢复备份。
+
+生成更新包：
+
+```bash
+cargo build --release
+python3 tools/make_update_zip.py --binary ./target/release/onpaper
+```
+
+打包的是**编译产物**而不是源码 —— 服务端不编译上传的代码（那等于给后台开
+任意命令执行）。跨系统安装要选对平台的二进制：Linux 服务器用 Linux 编译的
+`onpaper`，Windows 用 `onpaper.exe`。
+
+> 容器自更新替换的是当前容器内的文件；如果之后**重建容器 / 换镜像**，
+> 会被镜像里的版本覆盖，那时请走方式一或方式二。
 
 ---
 

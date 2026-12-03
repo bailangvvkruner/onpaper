@@ -15,6 +15,7 @@ mod security;
 mod seed;
 mod smart;
 mod store;
+mod updater;
 mod util;
 mod views;
 mod web;
@@ -79,6 +80,9 @@ pub struct Inner {
     /// 只在启动与改稿后重算（`refresh_base_url`），不在请求路径上。
     /// 用 `String` 而不是 `str`：`ArcSwap` 的 `RefCnt` 要求 `Sized`。
     pub base_url_cell: Arc<ArcSwap<String>>,
+    /// 后台装完更新后用它触发优雅退出；由 systemd / Docker 的重启策略拉起新版本。
+    /// 只在更新这一条冷路径上 notify，命中路径零开销。
+    pub shutdown: Arc<tokio::sync::Notify>,
     pub started: Instant,
 }
 
@@ -275,6 +279,9 @@ fn main() -> anyhow::Result<()> {
 async fn run() -> anyhow::Result<()> {
     let data_dir = PathBuf::from(env_or("ONPAPER_DATA", "./data"));
     std::fs::create_dir_all(&data_dir)?;
+    // Windows 上正在运行的 exe 不能覆盖：上次更新只能留下替换标记，
+    // 必须赶在监听端口之前补齐，否则新版本要等到再重启一次才生效。
+    updater::apply_pending_on_start(&data_dir);
 
     let addr: SocketAddr = env_or("ONPAPER_ADDR", "0.0.0.0:8080").parse()?;
     // 默认留空：监听地址不等于对外地址，拿它拼绝对链接会把源站坐标写进 RSS
@@ -282,9 +289,16 @@ async fn run() -> anyhow::Result<()> {
     let admin_user = env_or("ONPAPER_ADMIN_USER", "admin");
     // 空字符串按「没设」处理：docker compose 里 `${ONPAPER_ADMIN_PASS:-}`
     // 在未配置时就会传进来一个空串，若当成真实密码，管理员密码就是空的。
+    //
+    // **默认口令固定为 `admin`**（用户明确要求：自己装机、内网、1Panel 里
+    // 图省事，不愿每次去翻 initial-admin.txt）。这确实不安全 —— 公网部署
+    // 请务必用 ONPAPER_ADMIN_PASS 覆盖，或首登后立刻在后台改密码。
+    // 首次启动时日志会打一条醒目警告提醒这件事。
+    let default_pass = "admin";
     let admin_pass = std::env::var("ONPAPER_ADMIN_PASS")
         .ok()
-        .filter(|p| !p.trim().is_empty());
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| default_pass.to_string());
 
     let store = store::Store::open(&data_dir)?;
     let settings = store::ensure_settings(&store)?;
@@ -294,23 +308,26 @@ async fn run() -> anyhow::Result<()> {
         tracing::info!("首次启动，已写入演示内容");
     }
 
-    // 创建管理员账号；未指定密码时随机生成并落盘
-    let created = store::ensure_admin(
-        &store,
-        &admin_user,
-        admin_pass.as_deref().unwrap_or("__random__"),
-    )?;
-    let mut generated = None;
-    if created && admin_pass.is_none() {
-        let password = security::random_hex(6);
-        let hash = security::hash_password(&password)?;
-        store.save_user(&model::User {
-            username: admin_user.clone(),
-            password_hash: hash,
-            created_at: util::now_secs(),
-        })?;
-        std::fs::write(data_dir.join("initial-admin.txt"), format!("{admin_user}\n{password}\n"))?;
-        generated = Some(password);
+    // 创建管理员账号。密码默认就是 `admin`（见上面 default_pass 的说明），
+    // 不再随机生成 —— 用户明确要求默认口令可预期。
+    let created = store::ensure_admin(&store, &admin_user, &admin_pass)?;
+    // 一次性迁移开关：老数据库里已经有 admin 账号，光改代码里的默认值
+    // 不会生效（ensure_admin 只在账号不存在时创建）。设置这个变量启动一次，
+    // 把已有账号的密码重置成 ONPAPER_ADMIN_PASS / 默认 admin，之后务必移除。
+    if env_flag("ONPAPER_RESET_ADMIN_PASS") {
+        store::reset_admin_password(&store, &admin_user, &admin_pass)?;
+        tracing::warn!("已重置管理员密码；请立刻移除 ONPAPER_RESET_ADMIN_PASS 并重启");
+    }
+    if created {
+        std::fs::write(
+            data_dir.join("initial-admin.txt"),
+            format!("{admin_user}\n{admin_pass}\n"),
+        )?;
+        if admin_pass == default_pass {
+            tracing::warn!(
+                "  管理员密码是默认的 admin —— 公网部署请立刻在后台「设置 → 修改密码」改掉"
+            );
+        }
     }
 
     let site = store::load_site(&store)?;
@@ -339,7 +356,7 @@ async fn run() -> anyhow::Result<()> {
             data_dir: data_dir.clone(),
             base_url: base_url.clone(),
             admin_user: admin_user.clone(),
-            admin_pass: admin_pass.clone(),
+            admin_pass: Some(admin_pass.clone()),
             trust_proxy: env_flag("ONPAPER_TRUST_PROXY"),
             trusted_hops: env_or("ONPAPER_TRUSTED_HOPS", "1").trim().parse().unwrap_or(1),
             secure,
@@ -361,6 +378,7 @@ async fn run() -> anyhow::Result<()> {
         views: Arc::new(views::ViewCounter::new()),
         views_flush: std::sync::Mutex::new(()),
         base_url_cell: Arc::new(ArcSwap::from_pointee(String::new())),
+        shutdown: Arc::new(tokio::sync::Notify::new()),
         started: Instant::now(),
     }));
     // 首次算对外地址；之后每次改稿在 reload_blocking 里重算
@@ -467,6 +485,15 @@ async fn run() -> anyhow::Result<()> {
         )
         .route("/admin/settings", get(admin::settings_page))
         .route("/admin/settings/save", post(admin::settings_save))
+        .route("/admin/settings/update/check", post(admin::update_check))
+        .route("/admin/settings/update/download", post(admin::update_download))
+        .route(
+            "/admin/settings/update/upload",
+            post(admin::update_upload).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
+        .route("/admin/settings/update/install", post(admin::update_install))
+        .route("/admin/settings/update/rollback", post(admin::update_rollback))
+        .route("/admin/settings/update/discard", post(admin::update_discard))
         .route("/admin/password", post(admin::password_save))
         .route(
             "/admin/upload",
@@ -534,8 +561,8 @@ async fn run() -> anyhow::Result<()> {
     tracing::info!("  数据目录  {}", data_dir.display());
     tracing::info!("  站点标题  {}", settings.title);
     tracing::info!("  管理员    {admin_user}");
-    if let Some(password) = generated {
-        tracing::warn!("  初始密码  {password}   （已写入 data/initial-admin.txt）");
+    if created {
+        tracing::warn!("  初始密码  {admin_pass}   （已写入 data/initial-admin.txt，请尽快修改）");
     }
     tracing::info!("  演示数据  {}", if seeded { "已写入" } else { "已存在，跳过" });
     tracing::info!(
@@ -548,7 +575,7 @@ async fn run() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown_signal(state.shutdown.clone()))
     .await?;
 
     tracing::info!("服务已优雅退出");
@@ -588,7 +615,7 @@ fn flush_views(state: &AppState) -> usize {
     }
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(restart: Arc<tokio::sync::Notify>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -612,6 +639,7 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+        _ = restart.notified() => tracing::info!("更新已安装，正在优雅退出以加载新版本"),
     }
     tracing::info!("收到退出信号，正在停止接收新请求");
 }

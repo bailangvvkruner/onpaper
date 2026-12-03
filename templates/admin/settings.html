@@ -65,5 +65,40 @@
       <div class="kv-row"><dt>{{ t('admin.cache_policy') }}</dt><dd>{{ t('admin.cache_policy_value') }}</dd></div>
     </dl>
   </section>
+
+  <section class="panel" id="update-panel">
+    <h2 class="panel-title">{{ t('admin.update.title') }}</h2>
+    <dl class="kv">
+      <div class="kv-row"><dt>{{ t('admin.update.current') }}</dt><dd>v{{ update.current }}</dd></div>
+      {% if update.staged %}<div class="kv-row"><dt>{{ t('admin.update.staged') }}</dt><dd>v{{ update.staged }}</dd></div>{% endif %}
+      {% if update.backup %}<div class="kv-row"><dt>{{ t('admin.update.backup') }}</dt><dd>v{{ update.backup }}</dd></div>{% endif %}
+    </dl>
+    {% if update.needs_restart %}<p class="field-warn">{{ t('admin.update.needs_restart') }}</p>{% endif %}
+    <p class="field-hint">{{ t('admin.update.hint') }}</p>
+
+    <form id="update-upload-form" class="stack-form" enctype="multipart/form-data">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <label class="field"><span>{{ t('admin.update.package') }}</span><input type="file" name="file" accept=".zip,application/zip" required></label>
+      <button class="btn" type="submit" data-label="{{ t('admin.update.upload') }}">{{ t('admin.update.upload') }}</button>
+    </form>
+
+    <div class="update-actions">
+      <button type="button" class="btn" id="update-check" data-busy="{{ t('admin.update.checking') }}">{{ t('admin.update.check') }}</button>
+      <button type="button" class="btn" id="update-download" data-busy="{{ t('admin.update.downloading') }}" disabled>{{ t('admin.update.download') }}</button>
+      <button type="button" class="btn" id="update-install" data-busy="{{ t('admin.update.installing') }}"{% if not update.staged %} disabled{% endif %}>{{ t('admin.update.install') }}</button>
+      {% if update.backup %}<button type="button" class="btn" id="update-rollback" data-busy="{{ t('admin.update.rolling_back') }}">{{ t('admin.update.rollback') }}</button>{% endif %}
+      {% if update.staged %}<button type="button" class="btn" id="update-discard">{{ t('admin.update.discard') }}</button>{% endif %}
+    </div>
+    <p id="update-msg" class="notice" hidden></p>
+  </section>
 </div>
+
+<div id="update-i18n" hidden
+  data-ok="{{ t('admin.update.ok') }}"
+  data-fail="{{ t('admin.update.fail') }}"
+  data-latest="{{ t('admin.update.latest') }}"
+  data-new="{{ t('admin.update.newer') }}"
+  data-confirm-install="{{ t('admin.update.confirm_install') }}"
+  data-confirm-rollback="{{ t('admin.update.confirm_rollback') }}"
+  data-saved="{{ t('admin.update.saved') }}"></div>
 {% endblock %}

@@ -49,6 +49,16 @@ jobs:
           curl -fsS -o /dev/null -w "首页 %{http_code}\n" http://127.0.0.1:18099/
           curl -fsS -o /dev/null -w "订阅 %{http_code}\n" http://127.0.0.1:18099/feed.xml
 
+      - name: 打后台更新包（构建产物，不含源码）
+        run: python3 tools/make_update_zip.py --binary ./target/release/onpaper
+
+      - name: 上传更新包制品
+        uses: actions/upload-artifact@v4
+        with:
+          name: onpaper-update
+          path: onpaper-update-*.zip
+          if-no-files-found: error
+
   docker:
     name: Docker 镜像（musl 静态 / 推 GHCR）
     runs-on: ubuntu-latest
@@ -104,7 +114,7 @@ jobs:
           curl -fsS -o /dev/null -w "首页 %{http_code}\n" http://127.0.0.1:8080/
           echo "--- 镜像内的二进制应当是静态链接 ---"
           docker run --rm --entrypoint /bin/sh onpaper:ci -c \
-            "ls -lh /usr/local/bin/onpaper; file /usr/local/bin/onpaper 2>/dev/null || true; ldd /usr/local/bin/onpaper 2>&1 || true"
+            "ls -lh /app/onpaper; file /app/onpaper 2>/dev/null || true; ldd /app/onpaper 2>&1 || true"
           docker logs op-ci | tail -20
           docker rm -f op-ci
 
@@ -189,6 +199,13 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+      - name: 取回后台更新包
+        if: github.event_name != 'pull_request'
+        uses: actions/download-artifact@v4
+        with:
+          name: onpaper-update
+          path: update-bundle
+
       - name: 挂到 Release（免登录、长期可下载）
         # Actions 制品需要登录才能下、30 天就过期；GHCR 的包又默认私有。
         # Release 附件是唯一「谁都能下、不会过期」的通道，所以这里再传一份。
@@ -220,3 +237,13 @@ jobs:
           fi
           gh release upload "$TAG" "$ASSET" --clobber
           echo "下载地址：${{ github.server_url }}/${{ github.repository }}/releases/download/${TAG}/${ASSET}"
+
+          # 后台「检查新版本 / 下载官方更新包」依赖这个附件名：
+          # updater::check_release 只认 onpaper-update-*.zip。
+          UPDATE_ZIP=$(find update-bundle -name 'onpaper-update-*.zip' -type f | head -n 1)
+          if [ -n "$UPDATE_ZIP" ]; then
+            gh release upload "$TAG" "$UPDATE_ZIP" --clobber
+            echo "更新包附件：$(basename "$UPDATE_ZIP")"
+          else
+            echo "::warning::没有找到更新包，后台自动下载将不可用"
+          fi

@@ -65,14 +65,17 @@ RUN apk add --no-cache ca-certificates tzdata \
 
 WORKDIR /app
 
-COPY --from=builder /build/target/x86_64-unknown-linux-musl/release/onpaper /usr/local/bin/onpaper
+# 程序、模板、资源都放在 /app 并归运行用户所有：后台「设置 → 程序更新」
+# 需要在运行时原子替换它们。放 /usr/local/bin 会让非 root 容器无法自更新。
+COPY --from=builder /build/target/x86_64-unknown-linux-musl/release/onpaper /app/onpaper
 COPY --from=builder /build/templates /app/templates
 COPY --from=builder /build/assets /app/assets
 # 许可证与说明随镜像分发：LABEL 里写了 MIT，镜像里就该有对应文件
 COPY LICENSE README.md /app/
 
 # 数据目录（redb 数据库 + uploads 上传文件）
-RUN mkdir -p /data && chown 10001:10001 /data
+RUN mkdir -p /data && chown 10001:10001 /data \
+    && chown -R 10001:10001 /app
 VOLUME ["/data"]
 
 ENV ONPAPER_ADDR=0.0.0.0:8080 \
@@ -88,4 +91,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
 
-ENTRYPOINT ["/usr/local/bin/onpaper"]
+ENTRYPOINT ["/app/onpaper"]

@@ -734,6 +734,7 @@ pub async fn settings_page(
             ok => q.ok.is_some(),
             error => "",
             base_url_is_ip => base_url_is_ip,
+            update => crate::updater::status(&st.cfg.data_dir),
         },
     )
 }
@@ -883,6 +884,252 @@ pub async fn password_save(
         }
     }
     redirect_with("/admin/settings", "1")
+}
+
+/* ---------------------------- 程序更新 ---------------------------- */
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateActionForm {
+    #[serde(default)]
+    pub _csrf: String,
+    /// 只允许传版本号：下载链接一律由服务端重新向 GitHub 核对，
+    /// 绝不接收客户端给的 URL，否则后台就成了打内网 / 云元数据的 SSRF 跳板。
+    #[serde(default)]
+    pub version: String,
+}
+
+fn json_ok(value: serde_json::Value) -> Response {
+    let mut res = Response::new(Body::from(value.to_string()));
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+fn update_token(st: &AppState, headers: &HeaderMap, form_token: &str) -> bool {
+    if csrf_ok(st, headers, form_token) {
+        return true;
+    }
+    headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|t| csrf_ok(st, headers, t))
+        .unwrap_or(false)
+}
+
+/// 检查 GitHub 上有没有新版本
+pub async fn update_check(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let token = headers.get("x-csrf-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !update_token(&st, &headers, token) {
+        tracing::warn!(target: "security", "检查更新 CSRF 校验失败");
+        return json_error(StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试");
+    }
+    match tokio::task::spawn_blocking(crate::updater::check_release).await {
+        Ok(Ok(rel)) => {
+            let current = crate::updater::Version::parse(crate::updater::current_version())
+                .unwrap_or(crate::updater::Version { major: 0, minor: 0, patch: 0 });
+            let newer = rel.version > current;
+            json_ok(serde_json::json!({
+                "version": rel.version.text(),
+                "asset": rel.asset,
+                "newer": newer,
+            }))
+        }
+        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "检查更新任务失败"),
+    }
+}
+
+/// 从官方 Release 下载更新包并暂存
+pub async fn update_download(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<UpdateActionForm>,
+) -> Response {
+    if !update_token(&st, &headers, &form._csrf) {
+        tracing::warn!(target: "security", "下载更新包 CSRF 校验失败");
+        return json_error(StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试");
+    }
+    let wanted = form.version.trim().trim_start_matches(['v', 'V']).to_string();
+    let data_dir = st.cfg.data_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        let release = crate::updater::check_release()?;
+        if release.version.text() != wanted {
+            anyhow::bail!("发现的版本与请求不一致，请重新检查更新");
+        }
+        crate::updater::stage_release(&release, &data_dir)
+    }).await {
+        Ok(Ok(info)) => json_ok(serde_json::json!({
+            "ok": true,
+            "version": info.version.text(),
+            "files": info.files,
+        })),
+        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "下载任务失败"),
+    }
+}
+
+/// 上传本地打包好的更新包。边收边写盘，超过 128 MB 立即断开。
+pub async fn update_upload(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    const MAX: u64 = 128 * 1024 * 1024;
+    let mut token = headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let dir = st.cfg.data_dir.join(".updates").join("incoming");
+    let _ = std::fs::create_dir_all(&dir);
+    let tmp = dir.join(format!("{}.zip", security::random_hex(12)));
+    let mut wrote = false;
+    let mut total = 0u64;
+    let mut too_large = false;
+    let mut read_failed = false;
+
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        match field.name().unwrap_or("") {
+            "_csrf" => {
+                token = field.text().await.unwrap_or_default();
+            }
+            "file" | "upload" => {
+                wrote = true;
+                let mut file = match tokio::fs::File::create(&tmp).await {
+                    Ok(f) => f,
+                    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "写入临时文件失败"),
+                };
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            total += chunk.len() as u64;
+                            if total > MAX {
+                                too_large = true;
+                                break;
+                            }
+                            if file.write_all(&chunk).await.is_err() {
+                                read_failed = true;
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            read_failed = true;
+                            break;
+                        }
+                    }
+                }
+                if too_large || read_failed {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let result = (|| -> Result<serde_json::Value, (StatusCode, String)> {
+        if !wrote {
+            return Err((StatusCode::BAD_REQUEST, "请选择更新包".to_string()));
+        }
+        if too_large {
+            return Err((StatusCode::BAD_REQUEST, "更新包超过 128 MB".to_string()));
+        }
+        if read_failed {
+            return Err((StatusCode::BAD_REQUEST, "上传中断，请重试".to_string()));
+        }
+        if !update_token(&st, &headers, &token) {
+            return Err((StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试".to_string()));
+        }
+        Ok(serde_json::Value::Null)
+    })();
+    if let Err((status, msg)) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return json_error(status, &msg);
+    }
+
+    let bytes = match std::fs::read(&tmp) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "读取更新包失败");
+        }
+    };
+    let data_dir = st.cfg.data_dir.clone();
+    let tmp_in_job = tmp.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let info = crate::updater::stage(&data_dir, &bytes)?;
+        let _ = std::fs::remove_file(&tmp_in_job);
+        Ok::<_, anyhow::Error>(info)
+    }).await;
+    match outcome {
+        Ok(Ok(info)) => json_ok(serde_json::json!({
+            "ok": true,
+            "version": info.version.text(),
+            "files": info.files,
+        })),
+        Ok(Err(err)) => {
+            let _ = std::fs::remove_file(&tmp);
+            json_error(StatusCode::BAD_REQUEST, &err.to_string())
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "校验更新包失败")
+        }
+    }
+}
+
+/// 安装暂存包并（若配置了 ONPAPER_RESTART_CMD）自动重启
+pub async fn update_install(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<UpdateActionForm>,
+) -> Response {
+    if !update_token(&st, &headers, &form._csrf) {
+        tracing::warn!(target: "security", "安装更新 CSRF 校验失败");
+        return json_error(StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试");
+    }
+    let data_dir = st.cfg.data_dir.clone();
+    match tokio::task::spawn_blocking(move || crate::updater::install(&data_dir)).await {
+        Ok(Ok(info)) => {
+            crate::updater::spawn_restart(st.shutdown.clone());
+            json_ok(serde_json::json!({ "ok": true, "version": info.version.text() }))
+        }
+        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "安装任务失败"),
+    }
+}
+
+pub async fn update_rollback(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<UpdateActionForm>,
+) -> Response {
+    if !update_token(&st, &headers, &form._csrf) {
+        tracing::warn!(target: "security", "回滚 CSRF 校验失败");
+        return json_error(StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试");
+    }
+    let data_dir = st.cfg.data_dir.clone();
+    match tokio::task::spawn_blocking(move || crate::updater::rollback(&data_dir)).await {
+        Ok(Ok(version)) => {
+            crate::updater::spawn_restart(st.shutdown.clone());
+            json_ok(serde_json::json!({ "ok": true, "version": version }))
+        }
+        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "回滚任务失败"),
+    }
+}
+
+pub async fn update_discard(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<UpdateActionForm>,
+) -> Response {
+    if !update_token(&st, &headers, &form._csrf) {
+        return json_error(StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试");
+    }
+    crate::updater::discard(&st.cfg.data_dir);
+    json_ok(serde_json::json!({ "ok": true }))
 }
 
 /* ------------------------------ 上传 ------------------------------ */

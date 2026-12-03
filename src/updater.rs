@@ -1,0 +1,574 @@
+//! 后台「设置 → 程序更新」：上传官方更新包（zip）后自动校验、备份、替换。
+//!
+//! ## 安全边界（不要放宽）
+//! - 包内只允许 `VERSION`、`CHANGELOG.md`、`onpaper[.exe]`、`templates/**`、`assets/**`。
+//!   `data/**` 永远不许碰 —— 那是文章、数据库和会话，更新程序不能覆盖数据。
+//! - **绝不编译、解释或执行包里的任何文件**。上传源码包让服务器 `cargo build`
+//!   等于给后台管理员开了任意命令执行（build.rs 就能跑 shell），这不是更新，
+//!   是后门。需要改源码请走 GitHub Release / 本地构建后打成更新包。
+//! - 文件名逐段校验：`..`、绝对路径、反斜杠、NUL 全部拒绝，杜绝 zip slip。
+//! - 包体积 128 MB，`archive::zip_read` 另有限制（单条目 64 MB / 总量 256 MB /
+//!   4096 个条目），防解压炸弹。
+//! - 安装前把当前二进制 + templates + assets 备份到 `data/.updates/backup`，
+//!   可一键回滚。整个过程不写 `data` 里的业务数据。
+//!
+//! 冷路径模块：只在站长点「检查 / 上传 / 安装 / 回滚」时运行，
+//! 命中路径（首页 / 文章 / 标签 / 搜索）不会碰到这里任何代码。
+
+use anyhow::{anyhow, bail, Context, Result};
+use std::path::Path;
+use std::process::Command;
+
+/// 更新工作目录（在 data_dir 下，跟着数据一起备份/迁移）
+const UPDATE_DIR: &str = ".updates";
+/// 上传包上限
+const MAX_BUNDLE: usize = 128 * 1024 * 1024;
+/// 自动检查更新的仓库，可用 ONPAPER_UPDATE_REPO 覆盖
+const DEFAULT_REPO: &str = "q815881722/onpaper";
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl Version {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let s = raw.trim().trim_start_matches(['v', 'V']);
+        let mut it = s.split('.');
+        let major = it.next().and_then(|x| x.parse().ok())
+            .ok_or_else(|| anyhow!("版本号格式不正确: {raw}"))?;
+        let minor = it.next().and_then(|x| x.parse().ok())
+            .ok_or_else(|| anyhow!("版本号格式不正确: {raw}"))?;
+        let patch = it.next().and_then(|x| x.parse().ok())
+            .ok_or_else(|| anyhow!("版本号格式不正确: {raw}"))?;
+        if it.next().is_some() || s.is_empty() {
+            bail!("版本号格式不正确: {raw}");
+        }
+        Ok(Self { major, minor, patch })
+    }
+
+    pub fn text(&self) -> String {
+        format!("{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+pub fn current_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// 更新包内容摘要（给后台展示，不含文件内容）
+#[derive(Debug, Clone)]
+pub struct BundleInfo {
+    pub version: Version,
+    pub files: usize,
+}
+
+/// 当前状态：运行版本 / 暂存包 / 可回滚备份 / 是否需要重启
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Status {
+    pub current: String,
+    pub staged: Option<String>,
+    pub backup: Option<String>,
+    pub needs_restart: bool,
+    pub repo: String,
+}
+
+pub fn status(data_dir: &Path) -> Status {
+    let root = data_dir.join(UPDATE_DIR);
+    let staged = read_version_file(&root.join("staging").join("VERSION"))
+        .and_then(|s| Version::parse(&s).ok().map(|v| v.text()));
+    let backup = read_version_file(&root.join("backup").join("VERSION"))
+        .and_then(|s| Version::parse(&s).ok().map(|v| v.text()));
+    Status {
+        current: current_version().to_string(),
+        staged,
+        backup,
+        needs_restart: root.join("needs-restart").exists() || cfg!(windows) && root.join("replace-on-start").exists(),
+        repo: update_repo(),
+    }
+}
+
+fn read_version_file(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn update_repo() -> String {
+    std::env::var("ONPAPER_UPDATE_REPO")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_REPO.to_string())
+}
+
+/// 规整后的相对路径。返回 None 表示不安全或不在白名单里。
+fn safe_rel(name: &str) -> Option<String> {
+    if name.is_empty() || name.starts_with('/') || name.contains('\\') || name.contains('\0') {
+        return None;
+    }
+    let mut out: Vec<&str> = Vec::new();
+    for part in name.split('/') {
+        match part {
+            "" | "." => return None,
+            ".." => return None,
+            _ => out.push(part),
+        }
+    }
+    let rel = out.join("/");
+    if rel == "VERSION" || rel == "CHANGELOG.md" || rel == "onpaper" || rel == "onpaper.exe" {
+        return Some(rel);
+    }
+    if rel.starts_with("templates/") || rel.starts_with("assets/") {
+        // 二级目录也不能夹带 `..`（上面逐段查过了，这里再挡一下隐藏的后门路径）
+        if rel.contains("//") || rel.split('/').any(|p| p.starts_with('.')) {
+            return None;
+        }
+        return Some(rel);
+    }
+    None
+}
+
+fn native_binary() -> &'static str {
+    if cfg!(windows) { "onpaper.exe" } else { "onpaper" }
+}
+
+/// zip 条目不带执行位，`fs::write` 落盘一律是 0644。曾在真实更新里踩到：
+/// 新二进制 rename 上位后 systemd 报 203/EXEC，整站起不来。
+/// 所以每次写入 / 替换 / 回滚二进制都必须显式补回执行位。
+#[cfg(unix)]
+fn ensure_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("设置可执行权限失败: {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn ensure_executable(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn valid_binary(name: &str, data: &[u8]) -> bool {
+    if name != native_binary() {
+        return false;
+    }
+    if cfg!(windows) {
+        data.starts_with(b"MZ")
+    } else {
+        data.starts_with(b"\x7fELF")
+    }
+}
+
+/// 校验并解包到 `data/.updates/staging`。
+/// 校验全部通过后才动 staging：上传一个坏包不会毁掉之前暂存的好包。
+pub fn stage(data_dir: &Path, bytes: &[u8]) -> Result<BundleInfo> {
+    if bytes.len() > MAX_BUNDLE {
+        bail!("更新包超过 128 MB");
+    }
+    let raw = crate::archive::zip_read(bytes).context("更新包不是有效的 zip")?;
+    let mut files: Vec<(String, Vec<u8>)> = Vec::with_capacity(raw.len());
+    for (name, data) in raw {
+        if name.ends_with('/') {
+            continue; // 目录条目，不需要落盘
+        }
+        let rel = safe_rel(&name)
+            .ok_or_else(|| anyhow!("更新包含有不允许的文件: {name}"))?;
+        files.push((rel, data));
+    }
+    let version_raw = files.iter()
+        .find(|(n, _)| n == "VERSION")
+        .map(|(_, d)| String::from_utf8_lossy(d).trim().to_string())
+        .ok_or_else(|| anyhow!("更新包缺少 VERSION 文件"))?;
+    let version = Version::parse(&version_raw)?;
+    if !files.iter().any(|(n, d)| valid_binary(n, d)) {
+        bail!(if cfg!(windows) {
+            "更新包里没有有效的 onpaper.exe"
+        } else {
+            "更新包里没有有效的 onpaper 可执行文件"
+        });
+    }
+    if !files.iter().any(|(n, _)| n.starts_with("templates/")) {
+        bail!("更新包缺少 templates 目录");
+    }
+    if !files.iter().any(|(n, _)| n.starts_with("assets/")) {
+        bail!("更新包缺少 assets 目录");
+    }
+
+    let staging = data_dir.join(UPDATE_DIR).join("staging");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).context("创建暂存目录失败")?;
+    for (rel, data) in &files {
+        let target = staging.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("创建目录失败: {rel}"))?;
+        }
+        std::fs::write(&target, data).with_context(|| format!("写入失败: {rel}"))?;
+        if rel == native_binary() {
+            ensure_executable(&target)?;
+        }
+    }
+    // 标记里再存一份版本，便于后台直接读取，不必解压整个包
+    std::fs::write(staging.join("STAGED_VERSION"), version.text())?;
+
+    Ok(BundleInfo {
+        version,
+        files: files.len(),
+    })
+}
+
+/// 把当前程序（二进制 + 模板 + 静态资源）备份到 `data/.updates/backup`。
+fn make_backup(data_dir: &Path) -> Result<()> {
+    let root = data_dir.join(UPDATE_DIR);
+    let backup = root.join("backup");
+    let _ = std::fs::remove_dir_all(&backup);
+    std::fs::create_dir_all(&backup)?;
+
+    let exe = std::env::current_exe().context("无法取得当前程序路径")?;
+    if let Some(name) = exe.file_name() {
+        let saved = backup.join(name);
+        std::fs::copy(&exe, &saved).context("备份当前程序失败")?;
+        ensure_executable(&saved)?;
+    }
+    for dir in ["templates", "assets"] {
+        let src = std::env::current_dir()?.join(dir);
+        if src.is_dir() {
+            copy_dir(&src, &backup.join(dir))
+                .with_context(|| format!("备份 {dir} 失败"))?;
+        }
+    }
+    std::fs::write(backup.join("VERSION"), current_version())?;
+    Ok(())
+}
+
+fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_dir(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// 原子替换目录：`staged` 上位到 `live`，旧的 `live` 存进 `saved`。
+/// 任何一步失败都用临时名把旧目录还原，不会留下「半新半旧」的站点。
+fn swap_dir(staged: &Path, live: &Path, saved: &Path) -> Result<()> {
+    let tmp = saved.with_file_name(format!("{}-swap", saved.file_name().unwrap_or_default().to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(saved);
+    if live.exists() {
+        std::fs::rename(live, &tmp)?;
+    }
+    if let Err(err) = std::fs::rename(staged, live) {
+        if tmp.exists() {
+            let _ = std::fs::rename(&tmp, live);
+        }
+        return Err(err.into());
+    }
+    if tmp.exists() {
+        std::fs::rename(&tmp, saved)?;
+    }
+    Ok(())
+}
+
+/// 安装暂存包。成功后写 `needs-restart` 标记。
+pub fn install(data_dir: &Path) -> Result<BundleInfo> {
+    let root = data_dir.join(UPDATE_DIR);
+    let staging = root.join("staging");
+    if !staging.is_dir() {
+        bail!("没有待安装的更新包");
+    }
+    let raw_version = read_version_file(&staging.join("STAGED_VERSION"))
+        .ok_or_else(|| anyhow!("暂存包已损坏，请重新上传"))?;
+    let version = Version::parse(&raw_version)?;
+
+    make_backup(data_dir)?;
+
+    let cwd = std::env::current_dir().context("无法取得工作目录")?;
+    for dir in ["templates", "assets"] {
+        let staged = staging.join(dir);
+        if staged.is_dir() {
+            swap_dir(&staged, &cwd.join(dir), &root.join("backup").join(dir))
+                .with_context(|| format!("替换 {dir} 失败"))?;
+        }
+    }
+
+    let exe = std::env::current_exe().context("无法取得当前程序路径")?;
+    let new_exe = staging.join(native_binary());
+    if !new_exe.is_file() {
+        bail!("更新包里的程序文件不见了");
+    }
+    if cfg!(windows) {
+        // Windows 锁住正在运行的 exe，rename 会被拒绝：留标记给下次启动替换。
+        std::fs::rename(&new_exe, staging.join("replace-me.exe"))?;
+        std::fs::write(root.join("replace-on-start"), native_binary())?;
+    } else {
+        // Linux 上 rename 覆盖正在运行的 exe 是原子的：旧 inode 继续服务，
+        // 重启后自然切到新文件。
+        std::fs::rename(&new_exe, &exe)
+            .or_else(|_| std::fs::copy(&new_exe, &exe).map(|_| ()))
+            .context("替换程序文件失败")?;
+        ensure_executable(&exe)?;
+    }
+
+    std::fs::write(root.join("needs-restart"), version.text())?;
+    Ok(BundleInfo { version, files: 0 })
+}
+
+/// 启动时补齐 Windows 上推迟的 exe 替换。必须在任何请求进来之前调用。
+pub fn apply_pending_on_start(data_dir: &Path) {
+    let root = data_dir.join(UPDATE_DIR);
+    // 能跑到启动这一步就说明「装完待重启」已经完成，标记不能留着误导后台。
+    let _ = std::fs::remove_file(root.join("needs-restart"));
+    if !cfg!(windows) || !root.join("replace-on-start").exists() {
+        return;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let pending = root.join("staging").join("replace-me.exe");
+    if pending.is_file() && std::fs::rename(&pending, &exe).is_ok() {
+        let _ = ensure_executable(&exe);
+        let _ = std::fs::remove_file(root.join("replace-on-start"));
+        tracing::info!("已应用上次更新留下的程序替换");
+    }
+}
+
+/// 回滚到安装前的版本。
+pub fn rollback(data_dir: &Path) -> Result<String> {
+    let root = data_dir.join(UPDATE_DIR);
+    let backup = root.join("backup");
+    let version = read_version_file(&backup.join("VERSION"))
+        .ok_or_else(|| anyhow!("没有可回滚的备份"))?;
+
+    let cwd = std::env::current_dir().context("无法取得工作目录")?;
+    for dir in ["templates", "assets"] {
+        let from = backup.join(dir);
+        if from.is_dir() {
+            let live = cwd.join(dir);
+            let tmp = root.join("staging").join(format!("{dir}-rollback"));
+            let _ = std::fs::remove_dir_all(&tmp);
+            if live.exists() {
+                std::fs::rename(&live, &tmp)?;
+            }
+            if let Err(err) = std::fs::rename(&from, &live) {
+                if tmp.exists() {
+                    let _ = std::fs::rename(&tmp, &live);
+                }
+                return Err(err.into());
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    if let Some(name) = backup.join(native_binary()).file_name() {
+        let saved = backup.join(name);
+        if saved.is_file() {
+            if cfg!(windows) {
+                std::fs::rename(&saved, root.join("staging").join("replace-me.exe"))?;
+                std::fs::write(root.join("replace-on-start"), name.to_string_lossy().as_bytes())?;
+            } else {
+                let exe = std::env::current_exe()?;
+                std::fs::copy(&saved, &exe).context("恢复程序文件失败")?;
+                ensure_executable(&exe)?;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(root.join("needs-restart"));
+    let _ = std::fs::remove_dir_all(root.join("staging"));
+    Ok(version)
+}
+
+/// 丢弃暂存包，不影响当前运行的版本。
+pub fn discard(data_dir: &Path) {
+    let root = data_dir.join(UPDATE_DIR);
+    let _ = std::fs::remove_dir_all(root.join("staging"));
+    let _ = std::fs::remove_file(root.join("needs-restart"));
+    let _ = std::fs::remove_file(root.join("replace-on-start"));
+}
+
+/* ------------------------- GitHub Release 检查 ------------------------- */
+
+#[derive(Debug, Clone)]
+pub struct Release {
+    pub version: Version,
+    pub asset: String,
+    pub url: String,
+}
+
+fn http_get(url: &str) -> Result<Vec<u8>> {
+    // curl 优先（服务器标配），没有就用 busybox / GNU wget（alpine 运行时有）
+    let curl = Command::new("curl")
+        .args(["-fsSL", "--max-time", "20", url])
+        .output();
+    if let Ok(out) = curl {
+        if out.status.success() && out.stdout.len() <= MAX_BUNDLE {
+            return Ok(out.stdout);
+        }
+    }
+    let wget = Command::new("wget")
+        .args(["-q", "-T", "20", "-O", "-", url])
+        .output()
+        .context("找不到 curl / wget，无法自动检查更新")?;
+    if !wget.status.success() {
+        bail!("下载失败（HTTP 错误或网络不可达）");
+    }
+    if wget.stdout.len() > MAX_BUNDLE {
+        bail!("下载内容超过 128 MB");
+    }
+    Ok(wget.stdout)
+}
+
+/// 查 GitHub 最新 Release，找名字含 `onpaper-update-` 的 zip 附件。
+/// 用阻塞命令，调用方必须放在 spawn_blocking 里。
+pub fn check_release() -> Result<Release> {
+    let repo = update_repo();
+    if !repo.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.')) {
+        bail!("ONPAPER_UPDATE_REPO 格式不正确");
+    }
+    let api = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let body = http_get(&api).context("查询 GitHub Release 失败")?;
+    let json: serde_json::Value = serde_json::from_slice(&body).context("解析 Release 数据失败")?;
+    let tag = json.get("tag_name").and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("Release 没有版本号"))?;
+    let version = Version::parse(tag)?;
+    let asset = json.get("assets")
+        .and_then(|v| v.as_array())
+        .and_then(|list| list.iter().find_map(|a| {
+            let name = a.get("name")?.as_str()?;
+            if name.starts_with("onpaper-update-") && name.ends_with(".zip") {
+                Some(name.to_string())
+            } else {
+                None
+            }
+        }))
+        .ok_or_else(|| anyhow!("这个 Release 没有可安装的更新包附件"))?;
+    let url = format!("https://github.com/{repo}/releases/latest/download/{asset}");
+    Ok(Release { version, asset, url })
+}
+
+/// 下载 Release 附件并暂存；调用方必须放在 spawn_blocking 里。
+pub fn stage_release(release: &Release, data_dir: &Path) -> Result<BundleInfo> {
+    let bytes = http_get(&release.url).context("下载更新包失败")?;
+    stage(data_dir, &bytes)
+}
+
+/// 更新完成后延时触发重启。两种模式：
+/// - `ONPAPER_AUTO_RESTART=1`（推荐）：优雅退出，交给 systemd `Restart=always`
+///   或 Docker `--restart unless-stopped` 拉起新版本。服务内部调 systemctl
+///   重启自己通常会被 polkit 拒绝，不要走那条路。
+/// - `ONPAPER_RESTART_CMD=<shell 命令>`：兜底，执行自定义命令。
+/// 两者都不配就只写 `needs-restart` 标记，由站长手动重启。
+pub fn spawn_restart(shutdown: std::sync::Arc<tokio::sync::Notify>) {
+    let auto = std::env::var("ONPAPER_AUTO_RESTART")
+        .ok()
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    let cmd = std::env::var("ONPAPER_RESTART_CMD")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if !auto && cmd.is_none() {
+        return;
+    }
+    tokio::spawn(async move {
+        // 让 HTTP 响应先回到浏览器，再重启自己
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if auto {
+            shutdown.notify_waiters();
+            return;
+        }
+        let Some(cmd) = cmd else { return };
+        match tokio::task::spawn_blocking(move || {
+            Command::new("sh").arg("-c").arg(&cmd).output()
+        }).await {
+            Ok(Ok(out)) if out.status.success() => tracing::info!("更新重启命令已执行"),
+            Ok(Ok(out)) => tracing::error!("更新重启命令失败: {}", String::from_utf8_lossy(&out.stderr).trim()),
+            Ok(Err(err)) => tracing::error!("更新重启命令执行失败: {err}"),
+            Err(err) => tracing::error!("更新重启任务失败: {err}"),
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::zip_write;
+
+    fn bundle(version: &str, extra: Vec<(String, Vec<u8>)>) -> Vec<u8> {
+        let mut files = vec![
+            ("VERSION".to_string(), version.as_bytes().to_vec()),
+            ("templates/index.html".to_string(), b"hi".to_vec()),
+            ("assets/style.css".to_string(), b"body{}".to_vec()),
+        ];
+        // 测试在 Windows 与 Linux 上都能跑：带两个平台的魔数，stage 会挑当前平台的那个。
+        files.push(("onpaper".to_string(), b"\x7fELF TEST".to_vec()));
+        files.push(("onpaper.exe".to_string(), b"MZ TEST".to_vec()));
+        files.extend(extra);
+        zip_write(&files).unwrap()
+    }
+
+    #[test]
+    fn version_parse_and_compare() {
+        let a = Version::parse("v0.4.4").unwrap();
+        let b = Version::parse("0.4.10").unwrap();
+        assert!(b > a);
+        assert_eq!(b.text(), "0.4.10");
+        assert!(Version::parse("abc").is_err());
+        assert!(Version::parse("1.2").is_err());
+    }
+
+    #[test]
+    fn safe_rel_rejects_traversal_and_data() {
+        for bad in ["../data/db", "/etc/passwd", "data/posts/a.md", "assets/../secret", "a\\b", "assets/.hidden/x"] {
+            assert!(safe_rel(bad).is_none(), "{bad} 应该被拒绝");
+        }
+        assert_eq!(safe_rel("templates/a/b.html").as_deref(), Some("templates/a/b.html"));
+        assert_eq!(safe_rel("VERSION").as_deref(), Some("VERSION"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_binary_keeps_its_executable_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("onpaper-exec-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        stage(&root, &bundle("0.4.5", vec![])).unwrap();
+        let staged = root.join(".updates").join("staging").join(native_binary());
+        let mode = std::fs::metadata(staged).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "更新包里的程序必须带执行位");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_validates_bundle() {
+        let root = std::env::temp_dir().join(format!("onpaper-updater-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let good = bundle("0.4.5", vec![]);
+        let info = stage(&root, &good).unwrap();
+        assert_eq!(info.version.text(), "0.4.5");
+        assert!(root.join(".updates/staging/templates/index.html").is_file());
+
+        let bad = bundle("0.4.6", vec![("data/secret.txt".to_string(), b"x".to_vec())]);
+        assert!(stage(&root, &bad).is_err());
+        // 坏包必须在解包之前被拦下，已暂存的好包保持原样
+        assert_eq!(
+            std::fs::read_to_string(root.join(".updates/staging/STAGED_VERSION")).unwrap(),
+            "0.4.5"
+        );
+
+        let no_version = zip_write(&[("templates/index.html".to_string(), b"x".to_vec())]).unwrap();
+        assert!(stage(&root, &no_version).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

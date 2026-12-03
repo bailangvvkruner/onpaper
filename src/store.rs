@@ -450,6 +450,15 @@ pub fn ensure_admin(store: &Store, username: &str, password: &str) -> Result<boo
     Ok(true)
 }
 
+/// 一次性迁移用：把已有管理员的密码重置为当前默认口令。
+/// 只在显式设置 ONPAPER_RESET_ADMIN_PASS 时调用，绝不在正常启动时碰用户的密码。
+pub fn reset_admin_password(store: &Store, username: &str, password: &str) -> Result<()> {
+    let user = store.user(username)?
+        .ok_or_else(|| anyhow::anyhow!("管理员账号不存在: {username}"))?;
+    let hash = crate::security::hash_password(password)?;
+    store.save_user(&User { password_hash: hash, ..user })
+}
+
 pub fn ensure_settings(store: &Store) -> Result<Settings> {
     if let Some(s) = store.settings()? {
         return Ok(s);

@@ -267,6 +267,22 @@
   width: 100%;
 }
 
+/* 设置页「程序更新」：一组并列操作按钮 */
+.update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+#update-panel .stack-form {
+  margin-top: 12px;
+}
+
+#update-panel .kv {
+  margin-bottom: 10px;
+}
+
 /* ---------------------------- 统计卡 ---------------------------- */
 
 .stat-grid {

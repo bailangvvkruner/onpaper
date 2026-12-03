@@ -307,11 +307,12 @@ docker run -d --name onpaper -p 8080:8080 -v onpaper-data:/data \
 
 两条路都能用，GHCR 的包**不需要改成公开**——私有包配个只读 token 就能拉。
 
-> **首次启动会随机生成管理员密码**，打印在日志里（搜「初始密码」），
-> 同时写入容器的 `/data/initial-admin.txt`：
-> `docker compose logs onpaper | grep 初始密码`。
-> 也可以先用 `.env` 指定 `ONPAPER_ADMIN_PASS=你的密码`（**只在数据库还没有管理员时生效**）。
-> 刻意不提供默认口令——写死 `admin` 的镜像上线几分钟就会被扫到。
+> **管理员账号默认是 `admin` / `admin`**（按可预期默认值的要求），首次启动会
+> 把账号与密码写进 `/data/initial-admin.txt`，同时打印在日志里。
+> **公网部署请务必在 `.env` 里设置 `ONPAPER_ADMIN_PASS` 成强密码**——
+> `admin/admin` 是扫描器第一批尝试的凭据，几分钟内就会被撞到。
+> 该变量只在数据库还没有管理员时生效；已有库想一次性切回默认口令，
+> 临时设 `ONPAPER_RESET_ADMIN_PASS=1` 启动一次，之后立刻改回 `0`。
 
 不用 Docker 就直接编译：
 
@@ -325,7 +326,7 @@ cargo build --release
 首次启动会：
 1. 建库并写入几篇演示文章
 2. 创建管理员账号 `admin`
-3. 密码取 `ONPAPER_ADMIN_PASS`；没设就**随机生成**，打印在日志里，同时写入 `data/initial-admin.txt`
+3. 密码取 `ONPAPER_ADMIN_PASS`；没设就是 `admin`，写入 `data/initial-admin.txt` 并在日志里警告
 
 后台地址：`http://<host>:8080/admin`
 
@@ -337,7 +338,11 @@ cargo build --release
 | `ONPAPER_DATA` | `./data` | 数据与上传目录 |
 | `ONPAPER_BASE_URL` | 空 | 对外站点地址（RSS/Sitemap 的绝对链接），后台「站点地址」优先。**留空则输出相对路径**——默认值绝不取监听地址，否则等于把源站坐标写进订阅文件 |
 | `ONPAPER_ADMIN_USER` | `admin` | 首次启动创建的管理员用户名 |
-| `ONPAPER_ADMIN_PASS` | 随机 | 首次启动创建的管理员密码 |
+| `ONPAPER_ADMIN_PASS` | `admin` | 首次启动创建的管理员密码；公网务必覆盖 |
+| `ONPAPER_RESET_ADMIN_PASS` | 关闭 | 一次性：把已有管理员密码重置成上面这个口令。启动一次后立刻关掉 |
+| `ONPAPER_AUTO_RESTART` | 关闭 | 后台安装更新后优雅退出，交给 systemd / Docker 的重启策略拉起新版本 |
+| `ONPAPER_RESTART_CMD` | 空 | 兜底的自定义重启 shell 命令，与 AUTO_RESTART 二选一 |
+| `ONPAPER_UPDATE_REPO` | `q815881722/onpaper` | 后台「检查新版本」读取的 GitHub 仓库 |
 | `ONPAPER_WORKERS` | CPU 核心数 | tokio 工作线程数 |
 | `ONPAPER_TIMING` | 关闭 | 设为 1 时在响应头返回 `Server-Timing`（默认关闭，省掉每请求的浮点格式化） |
 | `ONPAPER_TRUST_PROXY` | 关闭 | 信任 `X-Forwarded-For`，仅在反向代理后面才开 |
@@ -346,6 +351,20 @@ cargo build --release
 | `ONPAPER_RATE_DYNAMIC` | `600` | 每 IP 每分钟动态请求上限（本机压测时可临时调高） |
 | `ONPAPER_RATE_ASSETS` | `2400` | 每 IP 每分钟静态/媒体请求上限（视频拖动会连发 Range） |
 | `RUST_LOG` | `onpaper=info` | 日志级别；安全事件用 `target: "security"`，可单独过滤 |
+
+### 后台程序更新（设置 → 程序更新）
+
+点「检查新版本」会从 GitHub Release 找最新包，一键下载安装；也可以本地打包后上传：
+
+```bash
+cargo build --release
+python3 tools/make_update_zip.py --binary ./target/release/onpaper
+```
+
+只接受 `VERSION` / 二进制 / `templates/**` / `assets/**` 的 zip：不执行包内代码、
+不覆盖 `data/`（文章、数据库、会话）。安装前自动备份，可一键回滚；装完优雅退出，
+由 `ONPAPER_AUTO_RESTART=1` 配合 systemd `Restart=always` 或 Docker
+`restart: unless-stopped` 自动拉起。完整步骤见 [docs/1panel.md](docs/1panel.md#更新)。
 
 ## 六、部署
 
@@ -371,7 +390,7 @@ docker compose down              # 停止，数据仍在卷里
 
 | 项目 | 值 |
 | --- | --- |
-| 管理员 | `admin` + **首次启动随机生成的密码**（日志里搜「初始密码」，或看 `/data/initial-admin.txt`） |
+| 管理员 | `admin` / `admin`（默认值，公网务必改）；账号与密码写在 `/data/initial-admin.txt` |
 | 端口 | 宿主机 `8080` → 容器 `8080`，改 `.env` 里的 `ONPAPER_PORT` |
 | 数据卷 | 命名卷 `onpaper-data` → 容器 `/data`（redb 数据库 + `uploads/`） |
 | 配置 | 复制 `.env.example` 为 `.env`，改端口/密码/站点地址 |

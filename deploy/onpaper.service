@@ -13,7 +13,9 @@ Environment=ONPAPER_DATA=/var/lib/onpaper
 Environment=ONPAPER_BASE_URL=https://example.com
 Environment=ONPAPER_WORKERS=4
 Environment=RUST_LOG=onpaper=info
-ExecStart=/usr/local/bin/onpaper
+# 后台安装更新后优雅退出，由 Restart=always 拉起新版本
+Environment=ONPAPER_AUTO_RESTART=1
+ExecStart=/opt/onpaper/onpaper
 Restart=always
 RestartSec=2
 
@@ -22,7 +24,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/onpaper
+ReadWritePaths=/var/lib/onpaper /opt/onpaper
 LimitNOFILE=65535
 
 [Install]
