@@ -11,7 +11,7 @@
 <section class="panel import-result">
   <div class="import-result-head">
     <h2 class="panel-title">{{ t('admin.import.from') }}{{ result.source }}</h2>
-    <span class="import-chip">{{ result.added }}{{ t('admin.import.added') }}</span>
+    <span class="import-chip{% if result.added == 0 and result.updated > 0 %} accent{% endif %}">{% if result.added == 0 and result.updated > 0 %}{{ t('admin.import.up_to_date') }}{% else %}{{ result.added }}{{ t('admin.import.added') }}{% endif %}</span>
     <span class="import-chip">{{ result.updated }}{{ t('admin.import.updated') }}</span>
     <span class="import-chip">{{ result.skipped }}{{ t('admin.import.skipped') }}</span>
     <span class="import-chip">{{ result.media }}{{ t('admin.import.media_chip') }}</span>

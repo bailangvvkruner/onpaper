@@ -1859,12 +1859,21 @@ pub async fn backup_import(
     st.reload().await;
     let warning_count = warnings.len();
     let mode = if replace { "覆盖" } else { "合并" };
+    // 同一份备份重复导入时 added=0、updated=N，以前只写「新增 0 篇」，
+    // 用户以为没导进去。这里直接把实情说清楚。
+    let counts = if outcome.added == 0 && outcome.updated > 0 {
+        format!(
+            "这些文章之前已导入，本次把 {} 篇更新到最新（没有新文章）",
+            outcome.updated
+        )
+    } else {
+        format!(
+            "新增 {} 篇，更新 {} 篇，跳过 {} 篇，媒体 {} 个",
+            outcome.added, outcome.updated, outcome.skipped, media_saved
+        )
+    };
     let detail = format!(
-        "{source} · {mode}导入完成：新增 {} 篇，更新 {} 篇，跳过 {} 篇，媒体 {} 个{}",
-        outcome.added,
-        outcome.updated,
-        outcome.skipped,
-        media_saved,
+        "{source} · {mode}导入完成：{counts}{}",
         if warning_count > 0 { format!("，{warning_count} 条提示") } else { String::new() }
     );
     let warn_text = warnings

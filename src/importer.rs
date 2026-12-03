@@ -340,17 +340,9 @@ fn import_kite_static(files: &[(String, Vec<u8>)], _names: &[String]) -> Result<
     let mut bundle = Bundle::new("Kite 静态导出");
     let mut seen_urls: HashMap<String, usize> = HashMap::new();
 
-    // 站点信息：根目录的 index.html 里有 og:site_name 与 <html lang>
-    for (key, content) in files {
-        let lower = key.to_ascii_lowercase();
-        if lower == "index.html" || lower.ends_with("/index.html") && lower.matches('/').count() == 0 {
-            let html = String::from_utf8_lossy(content);
-            if let Some(meta) = parse_kite_static_site(&html) {
-                bundle.meta = Some(meta);
-            }
-            break;
-        }
-    }
+    // 刻意不读 Kite 首页的 og:site_name：那是对方的站名，导入文章不该把
+    // 自己博客的标题/描述/语言改掉（用户实测被改成对方站名，且每次重导都会再改一次）。
+    // Halo / WordPress 等真正的「整站备份」仍然会带 meta，由调用方决定是否应用。
 
     // 搜索索引里有标题、日期和摘要，先建一张 url -> 元信息 的表。
     // 它比 HTML 里的 og: 标签更稳（后者依赖模板，前者是 Kite 自己的数据）。
@@ -388,8 +380,15 @@ fn import_kite_static(files: &[(String, Vec<u8>)], _names: &[String]) -> Result<
             continue;
         }
         let html = String::from_utf8_lossy(content);
+        // Kite 的 posts/ 与 archives/ 里混着标签页、关于页等非文章页面。
+        // 它们没有正文容器，属于正常的「不是文章」，静默跳过即可；
+        // 以前每篇都写一条警告，用户 15 篇文章收到 19 条「没找到正文」，
+        // 看起来像导入失败。只有声称是文章却解析失败才值得提醒。
+        if !html.contains("class=\"prose-almanac\"") {
+            continue;
+        }
         let Some((title, body_html, published, modified, _author)) = extract_kite_article(&html) else {
-            bundle.warnings.push(format!("{key}：没找到正文，已跳过"));
+            bundle.warnings.push(format!("{key}：正文结构异常，未导入"));
             continue;
         };
         let url = format!("/{}", lower.trim_end_matches("index.html"));
@@ -485,27 +484,6 @@ fn normalize_kite_url(url: &str) -> String {
     let u = url.trim().trim_end_matches("index.html");
     let u = u.trim_end_matches('/');
     u.to_ascii_lowercase()
-}
-
-/// 从 Kite 的首页 HTML 里取站点标题 / 描述 / 语言
-fn parse_kite_static_site(html: &str) -> Option<SiteMeta> {
-    let mut meta = SiteMeta::default();
-    meta.title = meta_content(html, "og:site_name");
-    meta.description = meta_content(html, "description");
-    if let Some(lang) = html
-        .split("<html")
-        .nth(1)
-        .and_then(|s| s.split('>').next())
-        .and_then(|attrs| attrs.split("lang=\"").nth(1))
-        .and_then(|s| s.split('"').next())
-    {
-        let l = lang.to_ascii_lowercase();
-        meta.language = Some(if l.starts_with("zh") { "zh-CN".to_string() } else { "en".to_string() });
-    }
-    if meta.title.is_none() && meta.description.is_none() && meta.language.is_none() {
-        return None;
-    }
-    Some(meta)
 }
 
 /// 取 `<meta property="og:xxx" content="...">` 或 `<meta name="xxx" content="...">`
@@ -1664,9 +1642,30 @@ mod tests {
         // 发布时间来自 og:published_time
         assert_eq!(p.published_at, 1782553540, "2026-06-27T09:45:40Z");
         assert!(p.updated_at > p.published_at, "modified 应晚于 published");
-        // 站点信息来自首页
-        let meta = bundle.meta.as_ref().expect("站点信息");
-        assert_eq!(meta.title.as_deref(), Some("我的站"));
+        // Kite 首页写的是对方的站名，导入文章绝不能覆盖自己的站点设置
+        assert!(bundle.meta.is_none(), "Kite 静态导出不应带站点信息");
+        assert!(bundle.warnings.is_empty(), "正常导入不该有噪音提示");
+    }
+
+    /// Kite 的 posts/ 下混着标签页之类的非文章 HTML：静默跳过，不刷警告。
+    #[test]
+    fn kite_non_article_pages_are_silent() {
+        let index = r#"[{"url":"/posts/019f0876-3e66-779a-b02c-db82da029451/",
+            "title":"真文章","date":"2026-06-27T09:45:40Z","text":"正文"}]"#;
+        let zip = archive::zip_write(&[
+            ("plugins/search/index.json".to_string(), index.as_bytes().to_vec()),
+            (
+                "posts/tag-rust/index.html".to_string(),
+                "<html><body><h1>标签页</h1></body></html>".as_bytes().to_vec(),
+            ),
+            (
+                "posts/019f0876-3e66-779a-b02c-db82da029451/index.html".to_string(),
+                r#"<html><body><div class="prose-almanac"><p>正文</p></div></body></html>"#.as_bytes().to_vec(),
+            ),
+        ]).unwrap();
+        let bundle = import_bytes("kite-mixed.zip", &zip).unwrap();
+        assert_eq!(bundle.posts.len(), 1);
+        assert!(bundle.warnings.is_empty(), "非文章页面不该产生警告：{:?}", bundle.warnings);
     }
 
     /// 用户实际备份包用的是 `archives/<id>/index.html`，不是 `posts/`。

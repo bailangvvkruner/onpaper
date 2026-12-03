@@ -377,6 +377,7 @@ const TABLE: &[(&'static str, Entry)] = &[
     ("admin.import.from", ("已从 ", "Imported from ")),
     ("admin.import.added", (" 新增", " added")),
     ("admin.import.updated", (" 更新", " updated")),
+    ("admin.import.up_to_date", ("已是最新", "Already up to date")),
     ("admin.import.skipped", (" 跳过", " skipped")),
     ("admin.import.media_chip", (" 媒体", " media")),
     ("admin.import.warn_count", (" 条提示（不阻断导入）", " notices (import continues)")),
