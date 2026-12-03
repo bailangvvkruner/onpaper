@@ -485,6 +485,8 @@ async fn run() -> anyhow::Result<()> {
         )
         .route("/admin/settings", get(admin::settings_page))
         .route("/admin/settings/save", post(admin::settings_save))
+        .route("/admin/about", get(admin::about_page))
+        .route("/admin/about/save", post(admin::about_save))
         .route("/admin/settings/update/check", post(admin::update_check))
         .route("/admin/settings/update/download", post(admin::update_download))
         .route(

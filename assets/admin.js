@@ -545,7 +545,77 @@
   initMisc();
 
   /* ---------------- 杂项：媒体库 / 备份 ---------------- */
+  // 语言下拉：侧栏有 overflow + backdrop-filter，会把绝对定位的浮层裁成半截。
+  // 展开时把浮层临时挂到 <body>，用 position:fixed 按触发按钮位置定位并夹在视口内，
+  // 关闭时再放回去。这样不受父级裁剪或层叠上下文影响。
+  function initLangMenu() {
+    Array.prototype.forEach.call(document.querySelectorAll('.admin-lang'), function (det) {
+      var list = det.querySelector('.admin-lang-list');
+      var sum = det.querySelector('summary');
+      if (!list || !sum) return;
+      var home = list.parentNode;
+      var open = false;
+
+      function place() {
+        if (!open) return;
+        var r = sum.getBoundingClientRect();
+        var vw = window.innerWidth || document.documentElement.clientWidth;
+        var vh = window.innerHeight || document.documentElement.clientHeight;
+        list.style.minWidth = '152px';
+        // 先按向下展开量高度
+        list.style.top = (r.bottom + 6) + 'px';
+        list.style.bottom = 'auto';
+        var lr = list.getBoundingClientRect();
+        // 优先与触发按钮右对齐；窄屏下这颗按钮常贴在导航条最右，
+        // 右对齐会把 152px 的菜单压到内容区上方并盖住「写新文章」，
+        // 所以窄屏改成靠视口右侧展开，视觉上更自然也不挡操作。
+        var left;
+        if (vw <= 860) {
+          left = vw - 8 - lr.width;
+        } else {
+          left = r.right - lr.width;
+          if (left < 8) left = 8;
+        }
+        if (left + lr.width > vw - 8) left = vw - 8 - lr.width;
+        list.style.left = left + 'px';
+        list.style.right = 'auto';
+        if (r.bottom + 6 + lr.height > vh - 8 && r.top - 6 - lr.height > 8) {
+          list.style.top = 'auto';
+          list.style.bottom = (vh - r.top + 6) + 'px';
+        }
+      }
+      function onDocClick(e) {
+        if (!list.contains(e.target) && !sum.contains(e.target)) {
+          det.open = false;
+          closeMenu();
+        }
+      }
+      function openMenu() {
+        if (open) return;
+        open = true;
+        document.body.appendChild(list);
+        list.classList.add('admin-lang-list--floating');
+        place();
+        setTimeout(function () { document.addEventListener('click', onDocClick); }, 0);
+      }
+      function closeMenu() {
+        if (!open) return;
+        open = false;
+        document.removeEventListener('click', onDocClick);
+        home.appendChild(list);
+        list.classList.remove('admin-lang-list--floating');
+        list.removeAttribute('style');
+      }
+      det.addEventListener('toggle', function () {
+        if (det.open) openMenu(); else closeMenu();
+      });
+      window.addEventListener('resize', place);
+      window.addEventListener('scroll', place, true);
+    });
+  }
+
   function initMisc() {
+    initLangMenu();
     // 媒体库：批量上传后刷新
     var mediaInput = document.getElementById('media-upload');
     if (mediaInput) {

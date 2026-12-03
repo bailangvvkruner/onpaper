@@ -104,6 +104,12 @@ pub struct SettingsForm {
     #[serde(default)]
     pub sitemap_enabled: String,
     #[serde(default)]
+    pub sitemap_include_posts: String,
+    #[serde(default)]
+    pub sitemap_lastmod: String,
+    #[serde(default)]
+    pub feed_include_dates: String,
+    #[serde(default)]
     pub _csrf: String,
 }
 
@@ -131,6 +137,16 @@ pub struct PreviewForm {
 pub struct MediaDeleteForm {
     #[serde(default)]
     pub path: String,
+    #[serde(default)]
+    pub _csrf: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AboutForm {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub content: String,
     #[serde(default)]
     pub _csrf: String,
 }
@@ -749,7 +765,6 @@ pub async fn settings_page(
             csrf => csrf,
             active => "settings",
             ok => q.ok.is_some(),
-            error => "",
             base_url_is_ip => base_url_is_ip,
             update => crate::updater::status(&st.cfg.data_dir),
         },
@@ -832,6 +847,9 @@ pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(
             .clamp(0, 50);
         settings.feed_full_text = form.feed_full_text.trim() == "1";
         settings.sitemap_enabled = form.sitemap_enabled.trim() == "1";
+        settings.sitemap_include_posts = form.sitemap_include_posts.trim() == "1";
+        settings.sitemap_lastmod = form.sitemap_lastmod.trim() == "1";
+        settings.feed_include_dates = form.feed_include_dates.trim() == "1";
     }
     settings.updated_at = util::now_secs();
 
@@ -850,6 +868,96 @@ pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(
         }
     }
     res
+}
+
+/* --------------------------- 关于页 --------------------------- */
+
+/// 页脚「关于」指向的独立页面。后台可以直接改它的正文，
+/// 不必进文章列表找一个叫 about 的「文章」。
+const ABOUT_SLUG: &str = "about";
+
+fn find_about(st: &AppState) -> Option<Post> {
+    st.data
+        .load_full()
+        .pages
+        .iter()
+        .find(|p| p.slug == ABOUT_SLUG)
+        .cloned()
+}
+
+pub async fn about_page(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<AdminUser>,
+    Query(q): Query<OkQuery>,
+) -> Response {
+    let csrf = csrf_from(&st, &headers);
+    let page = find_about(&st);
+    let missing = page.is_none();
+    admin_page(
+        &st,
+        "admin/about.html",
+        context! {
+            site => &st.data.load_full().settings,
+            user => auth.username,
+            csrf => csrf,
+            active => "about",
+            ok => q.ok.is_some(),
+            missing => missing,
+            page => page.as_ref(),
+        },
+    )
+}
+
+pub async fn about_save(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<AboutForm>,
+) -> Response {
+    if !csrf_ok(&st, &headers, &form._csrf) {
+        tracing::warn!(target: "security", "关于页保存 CSRF 校验失败");
+        return render::error_page(StatusCode::FORBIDDEN, "表单校验失败，请刷新页面重试");
+    }
+    if form.content.len() > MAX_CONTENT {
+        return render::error_page(StatusCode::PAYLOAD_TOO_LARGE, "正文过长（上限 4MB）");
+    }
+    let now = util::now_secs();
+    let mut page = find_about(&st).unwrap_or_else(|| Post {
+        id: store::new_id(),
+        slug: ABOUT_SLUG.to_string(),
+        title: "关于".to_string(),
+        excerpt: String::new(),
+        content: String::new(),
+        tags: vec![],
+        status: STATUS_PUBLISHED.to_string(),
+        kind: KIND_PAGE.to_string(),
+        created_at: now,
+        updated_at: now,
+        published_at: now,
+        views: 0,
+        lead: String::new(),
+    });
+    page.title = if form.title.trim().is_empty() {
+        "关于".to_string()
+    } else {
+        limited(&form.title, MAX_TITLE)
+    };
+    page.slug = ABOUT_SLUG.to_string();
+    page.content = form.content;
+    page.kind = KIND_PAGE.to_string();
+    page.status = STATUS_PUBLISHED.to_string();
+    page.updated_at = now;
+    let plain = markdown::plain_text(&page.content);
+    page.excerpt = markdown::excerpt_from(&plain, 90);
+    if page.published_at == 0 {
+        page.published_at = now;
+    }
+    if let Err(err) = st.store.put_post(&page) {
+        tracing::error!("保存关于页失败: {err:#}");
+        return render::error_page(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
+    }
+    st.reload().await;
+    Redirect::to("/admin/about?ok=1").into_response()
 }
 
 fn sanitize_base_url(raw: &str) -> String {

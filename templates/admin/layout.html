@@ -10,7 +10,7 @@
 <meta name="theme-color" content="#141311" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/style.css?v=408">
-<link rel="stylesheet" href="/assets/admin.css">
+<link rel="stylesheet" href="/assets/admin.css?v=415">
 <script src="/assets/theme.js"></script>
 </head>
 <body class="admin-body" data-lang="{{ lang }}">
@@ -26,6 +26,7 @@
     <a href="/admin/media"{% if active == "media" %} class="is-active" aria-current="page"{% endif %}>{{ t('admin.nav.media') }}</a>
     <a href="/admin/backup"{% if active == "backup" %} class="is-active" aria-current="page"{% endif %}>{{ t('admin.nav.backup') }}</a>
     <a href="/admin/settings"{% if active == "settings" %} class="is-active" aria-current="page"{% endif %}>{{ t('admin.nav.settings') }}</a>
+    <a href="/admin/about"{% if active == "about" %} class="is-active" aria-current="page"{% endif %}>{{ t('admin.nav.about') }}</a>
     <a href="/" target="_blank" rel="noopener">{{ t('admin.nav.site') }} ↗</a>
   </nav>
   <div class="admin-side-note">
@@ -55,7 +56,7 @@
     {% block content %}{% endblock %}
   </div>
 </div>
-<script src="/assets/admin.js" defer></script>
+<script src="/assets/admin.js?v=415" defer></script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

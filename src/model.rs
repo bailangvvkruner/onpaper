@@ -93,6 +93,15 @@ pub struct Settings {
     /// Sitemap 是否对外开放。关掉后 /sitemap.xml 返回 404。
     #[serde(default = "default_true")]
     pub sitemap_enabled: bool,
+    /// Sitemap 是否列出全部文章与标签。关掉后只留首页 + 独立页面，避免整站被一次枚举。
+    #[serde(default = "default_true")]
+    pub sitemap_include_posts: bool,
+    /// Sitemap 是否输出 <lastmod>（会暴露发布/更新时间线）。
+    #[serde(default = "default_true")]
+    pub sitemap_lastmod: bool,
+    /// RSS 是否输出 <pubDate>（同样暴露发文节奏）。
+    #[serde(default = "default_true")]
+    pub feed_include_dates: bool,
 
     pub updated_at: i64,
 }
@@ -133,6 +142,9 @@ impl Default for Settings {
             feed_limit: 20,
             feed_full_text: true,
             sitemap_enabled: true,
+            sitemap_include_posts: true,
+            sitemap_lastmod: true,
+            feed_include_dates: true,
             updated_at: 0,
         }
     }

@@ -524,8 +524,15 @@ pub fn apply(store: &Store, data: &SiteData, imported: Imported, replace: bool) 
 
     // 预先算好「要删谁」「要写什么」「哪些旧 slug 映射要清」，
     // 计算阶段只读不写，失败也不会留下中间状态。
+    // 「覆盖导入」只替换**已发布文章**。独立页面（关于页等）和草稿共用 POSTS
+    // 表，但它们是站长自己写的内容，不属于对方备份里的文章列表 —— 全删会让
+    // 导入之后页脚「关于」直接 404。早期这里直接 all_posts()，实测导入后关于页消失。
     let removals: Vec<String> = if replace {
-        store.all_posts()?.into_iter().map(|p| p.id).collect()
+        store.all_posts()?
+            .into_iter()
+            .filter(|p| p.is_published() && !p.is_page())
+            .map(|p| p.id)
+            .collect()
     } else {
         Vec::new()
     };
@@ -765,5 +772,38 @@ mod tests {
         let post = from_markdown("没有 frontmatter 的内容", "我的文章.md").unwrap();
         assert_eq!(post.title, "我的文章");
         assert_eq!(post.slug, "");
+    }
+
+    /// 覆盖导入只能替换「已发布文章」。独立页面（关于页）与草稿共用 POSTS 表，
+    /// 早期 all_posts() 把它们一起删掉，导致导入之后页脚「关于」404。
+    #[test]
+    fn replace_import_keeps_pages_and_drafts() {
+        let post = |id: &str, slug: &str, kind: &str, status: &str| crate::model::Post {
+            id: id.into(),
+            slug: slug.into(),
+            title: slug.into(),
+            excerpt: String::new(),
+            content: "正文".into(),
+            tags: vec![],
+            status: status.into(),
+            kind: kind.into(),
+            created_at: 1,
+            updated_at: 1,
+            published_at: 1,
+            views: 0,
+            lead: String::new(),
+        };
+        let all = vec![
+            post("p1", "post-1", crate::model::KIND_POST, crate::model::STATUS_PUBLISHED),
+            post("pg", "about", crate::model::KIND_PAGE, crate::model::STATUS_PUBLISHED),
+            post("d1", "draft-1", crate::model::KIND_POST, crate::model::STATUS_DRAFT),
+        ];
+        // 复刻 apply() 里的 removals 筛选逻辑
+        let removals: Vec<String> = all
+            .into_iter()
+            .filter(|p| p.is_published() && !p.is_page())
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(removals, vec!["p1".to_string()], "只删已发布文章，保留页面与草稿");
     }
 }

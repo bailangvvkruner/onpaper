@@ -743,20 +743,26 @@ fn feed_body(st: &AppState) -> anyhow::Result<(String, i64, &'static str)> {
             String::new()
         };
         items.push_str(&format!(
-            "<item><title>{}</title><link>{}/post/{}</link><guid isPermaLink=\"true\">{}/post/{}</guid>\
-             <pubDate>{}</pubDate><description>{}</description>{}{}</item>",
+            "<item><title>{}</title><link>{}/post/{}</link><guid isPermaLink=\"true\">{}/post/{}</guid>{}{}{}</item>",
             xml_escape(&post.title),
             base,
             post.slug,
             base,
             post.slug,
-            chrono_pubdate(post.sort_ts()),
-            xml_escape(&post.excerpt),
-            encoded,
-            post.tags
-                .iter()
-                .map(|t| format!("<category>{}</category>", xml_escape(t)))
-                .collect::<String>()
+            if data.settings.feed_include_dates {
+                format!("<pubDate>{}</pubDate>", chrono_pubdate(post.sort_ts()))
+            } else {
+                String::new()
+            },
+            format!("<description>{}</description>", xml_escape(&post.excerpt)),
+            format!(
+                "{}{}",
+                encoded,
+                post.tags
+                    .iter()
+                    .map(|t| format!("<category>{}</category>", xml_escape(t)))
+                    .collect::<String>()
+            )
         ));
     }
     let xml = format!(
@@ -764,13 +770,17 @@ fn feed_body(st: &AppState) -> anyhow::Result<(String, i64, &'static str)> {
          <rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" \
          xmlns:content=\"http://purl.org/rss/1.0/modules/content/\"><channel>\
          <title>{title}</title><link>{base}/</link><description>{desc}</description>\
-         <language>{lang}</language><lastBuildDate>{now}</lastBuildDate>\
+         <language>{lang}</language>{lastbuild}\
          <atom:link href=\"{base}/feed.xml\" rel=\"self\" type=\"application/rss+xml\"/>\
          {items}</channel></rss>",
         title = xml_escape(&data.settings.title),
         desc = xml_escape(&data.settings.description),
         lang = crate::i18n::site_default(&data.settings.language).code(),
-        now = chrono_pubdate(util::now_secs()),
+        lastbuild = if data.settings.feed_include_dates {
+            format!("<lastBuildDate>{}</lastBuildDate>", chrono_pubdate(util::now_secs()))
+        } else {
+            String::new()
+        },
         items = items
     );
     Ok((xml, last_modified(&data), "public, max-age=600"))
@@ -794,29 +804,41 @@ fn sitemap_body(st: &AppState) -> anyhow::Result<(String, i64, &'static str)> {
     let data = st.data.load();
     let base_url = st.base_url();
     let base = base_url.as_ref();
+    // 站长可在后台关掉 <lastmod>：它与 UUIDv7 时间前缀叠加会完整暴露发文节奏。
+    let show_lastmod = data.settings.sitemap_lastmod;
+    let put_lastmod = |ts: i64| -> String {
+        if show_lastmod {
+            format!("<lastmod>{}</lastmod>", util::fmt_iso(ts))
+        } else {
+            String::new()
+        }
+    };
     let mut urls = String::new();
     let mut push = |loc: String, lastmod: String, priority: &str| {
         urls.push_str(&format!(
-            "<url><loc>{loc}</loc><lastmod>{lastmod}</lastmod><priority>{priority}</priority></url>"
+            "<url><loc>{loc}</loc>{lastmod}<priority>{priority}</priority></url>"
         ));
     };
-    let newest = util::fmt_iso(last_modified(&data));
-    push(format!("{base}/"), newest.clone(), "1.0");
-    for post in &data.posts {
-        push(format!("{base}/post/{}", post.slug), util::fmt_iso(post.updated_at), "0.8");
+    push(format!("{base}/"), put_lastmod(last_modified(&data)), "1.0");
+    if data.settings.sitemap_include_posts {
+        for post in &data.posts {
+            push(format!("{base}/post/{}", post.slug), put_lastmod(post.updated_at), "0.8");
+        }
     }
     for page in &data.pages {
-        push(format!("{base}/p/{}", page.slug), util::fmt_iso(page.updated_at), "0.6");
+        push(format!("{base}/p/{}", page.slug), put_lastmod(page.updated_at), "0.6");
     }
-    for tag in &data.tags {
-        let last = data
-            .posts
-            .iter()
-            .filter(|p| p.tags.iter().any(|t| t == &tag.name))
-            .map(|p| p.updated_at)
-            .max()
-            .unwrap_or(0);
-        push(format!("{base}/tag/{}", tag.slug), util::fmt_iso(last), "0.4");
+    if data.settings.sitemap_include_posts {
+        for tag in &data.tags {
+            let last = data
+                .posts
+                .iter()
+                .filter(|p| p.tags.iter().any(|t| t == &tag.name))
+                .map(|p| p.updated_at)
+                .max()
+                .unwrap_or(0);
+            push(format!("{base}/tag/{}", tag.slug), put_lastmod(last), "0.4");
+        }
     }
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">{urls}</urlset>"

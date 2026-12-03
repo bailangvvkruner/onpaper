@@ -180,7 +180,10 @@
 
 .admin-lang-list {
   position: absolute;
-  right: 0;
+  /* 默认靠右展开；桌面侧栏窄，靠右会越出视口左侧。
+     JS 会把展开中的菜单挂到 body 上做 fixed 定位，这里的静态值只作为
+     未启用 JS 时的兜底。 */
+  left: 0;
   bottom: calc(100% + 8px);
   z-index: 60;
   min-width: 152px;
@@ -208,6 +211,24 @@
 .admin-lang-list li a[aria-current="true"] {
   background: var(--accent-soft);
   color: var(--accent-ink);
+}
+
+/* 挂到 <body> 的浮层：fixed 定位，脱离侧栏裁剪，层级压过侧栏与顶栏。
+   --glass 是半透明的，菜单浮在正文上时下面的橙色按钮会透出来，
+   看起来像被裁了一半；这里换成实心底色 + 轻微模糊。 */
+.admin-lang-list--floating {
+  position: fixed;
+  z-index: 2000;
+  /* 必须是不透明底色：--glass 只有 40% 透明度，浮在正文上时
+     下方的橙色按钮会透出来，看着像菜单被裁掉一半。 */
+  background: #fffdf9;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: var(--shadow-lg);
+}
+
+[data-theme="dark"] .admin-lang-list--floating {
+  background: #1c1a17;
 }
 
 /* ---------------------------- 主区域 ---------------------------- */
@@ -1432,6 +1453,9 @@ select {
     display: block;
   }
 
+  /* 侧栏转横向条时**不能**自己滚动：语言菜单是绝对定位的浮层，
+     父级一有 overflow 就会被裁成半截（实测只露出「nglish / 本語」）。
+     改成导航自己横向滚动，侧栏保持 overflow: visible。 */
   .admin-side {
     position: sticky;
     top: 8px;
@@ -1445,13 +1469,8 @@ select {
     align-items: center;
     gap: 10px;
     border-radius: 16px;
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: none;
-  }
-
-  .admin-side::-webkit-scrollbar {
-    display: none;
+    overflow: visible;
+    z-index: 70;
   }
 
   .admin-brand {
@@ -1466,10 +1485,20 @@ select {
     border-radius: 5px;
   }
 
+  /* 导航条自己横向滚动（min-width: 0 是 flex 子项能滚的前提），
+     这样侧栏本身就不用 overflow，语言菜单浮层不会被裁。 */
   .admin-nav {
     flex-direction: row;
     gap: 2px;
-    flex: none;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .admin-nav::-webkit-scrollbar {
+    display: none;
   }
 
   .admin-nav a {
@@ -1497,6 +1526,15 @@ select {
   .admin-main {
     margin-left: 0;
     padding: 14px 12px 36px;
+  }
+
+  /* 横向条贴着视口顶部，菜单再向上弹就会跑到屏幕外。
+     窄屏改为向下展开，并限制高度可滚。 */
+  .admin-lang-list {
+    top: calc(100% + 8px);
+    bottom: auto;
+    max-height: 60vh;
+    overflow-y: auto;
   }
 
   .admin-top {

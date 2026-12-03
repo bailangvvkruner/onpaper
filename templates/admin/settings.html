@@ -47,7 +47,10 @@
       </label>
       <label class="check-row"><input type="checkbox" name="feed_full_text" value="1"{% if site.feed_full_text %} checked{% endif %}> {{ t('admin.field.feed_full_text') }}</label>
       <label class="check-row"><input type="checkbox" name="feed_enabled" value="1"{% if site.feed_enabled %} checked{% endif %}> {{ t('admin.field.feed_enabled') }}</label>
+      <label class="check-row"><input type="checkbox" name="feed_include_dates" value="1"{% if site.feed_include_dates %} checked{% endif %}> {{ t('admin.field.feed_include_dates') }}</label>
       <label class="check-row"><input type="checkbox" name="sitemap_enabled" value="1"{% if site.sitemap_enabled %} checked{% endif %}> {{ t('admin.field.sitemap_enabled') }}</label>
+      <label class="check-row"><input type="checkbox" name="sitemap_include_posts" value="1"{% if site.sitemap_include_posts %} checked{% endif %}> {{ t('admin.field.sitemap_include_posts') }}</label>
+      <label class="check-row"><input type="checkbox" name="sitemap_lastmod" value="1"{% if site.sitemap_lastmod %} checked{% endif %}> {{ t('admin.field.sitemap_lastmod') }}</label>
 
       <label class="field">
         <span>{{ t('admin.field.language') }}</span>

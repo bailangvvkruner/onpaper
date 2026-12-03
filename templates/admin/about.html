@@ -1,0 +1,37 @@
+{% extends "admin/layout.html" %}
+
+{% block title %}{{ t('admin.about.title') }}{% endblock %}
+{% block heading %}{{ t('admin.about.title') }}{% endblock %}
+
+{% block content %}
+{% if ok %}<p class="notice ok">{{ t('admin.saved') }}</p>{% endif %}
+{% if missing %}<p class="notice">{{ t('admin.about.missing') }}</p>{% endif %}
+
+<div class="panel-grid settings-grid">
+  <section class="panel">
+    <h2 class="panel-title">{{ t('admin.about.page') }}</h2>
+    <form method="post" action="/admin/about/save" class="stack-form">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <label class="field">
+        <span>{{ t('admin.field.site_title') }}</span>
+        <input type="text" name="title" value="{% if page %}{{ page.title }}{% else %}关于{% endif %}" required>
+      </label>
+      <label class="field">
+        <span>{{ t('admin.about.body') }}</span>
+        <textarea name="content" rows="18" class="mono" placeholder="{{ t('admin.about.placeholder') }}">{% if page %}{{ page.content }}{% endif %}</textarea>
+        <small class="field-hint">{{ t('admin.about.body_hint') }}</small>
+      </label>
+      <button class="btn" type="submit">{{ t('admin.save_settings') }}</button>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2 class="panel-title">{{ t('admin.about.hint_title') }}</h2>
+    <p class="field-hint">{{ t('admin.about.hint') }}</p>
+    <dl class="kv">
+      <div class="kv-row"><dt>{{ t('admin.about.path') }}</dt><dd>/p/about</dd></div>
+      <div class="kv-row"><dt>{{ t('admin.about.footer_link') }}</dt><dd>{{ site.footer_about_url }}{% if not site.footer_about_url %}（{{ t('admin.about.hidden') }}）{% endif %}</dd></div>
+    </dl>
+  </section>
+</div>
+{% endblock %}
