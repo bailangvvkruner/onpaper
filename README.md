@@ -278,12 +278,14 @@ GitHub 不允许任何 token 改用户账号下包的可见性（`PATCH /user/pa
 # 始终指向 main 的最新构建，地址固定，不用跟着版本号改
 curl -LO https://github.com/q815881722/onpaper/releases/download/latest/onpaper-image-latest.tar.gz
 docker load -i onpaper-image-latest.tar.gz
+# load 完镜像名就是 ghcr.io/q815881722/onpaper:latest，不需要 retag
 docker run -d --name onpaper -p 8080:8080 -v onpaper-data:/data \
   ghcr.io/q815881722/onpaper:latest
 ```
 
-想固定某个版本，把文件名换成 `onpaper-image-v0.4.3.tar.gz`、目录里的 `latest`
-换成 `v0.4.3` 即可（每个 `v*` 标签的 Release 都会自动附一份）。
+想固定某个版本，把文件名换成 `onpaper-image-v0.4.3.tar.gz`、路径里的 `latest`
+换成 `v0.4.3` 即可（每个 `v*` 标签的 Release 都会自动附一份，包里同时带
+`:v0.4.3` 和 `:latest` 两个 tag）。
 
 **B. 让 `docker pull` 直接可用**：去
 `https://github.com/users/<用户名>/packages/container/onpaper/settings`

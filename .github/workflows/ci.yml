@@ -159,8 +159,26 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
-          docker save onpaper:ci | gzip -9 > onpaper-image.tar.gz
+          IMG="${{ steps.img.outputs.name }}"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VER="${{ github.ref_name }}"
+          else
+            VER="latest"
+          fi
+          # 直接 save onpaper:ci 的话，docker load 出来的名字就是 onpaper:ci，
+          # 跟 README 里写的 ghcr.io/... 对不上 —— 用户 load 完 run 会报
+          # "Unable to find image"。所以先打上正式 tag 再 save，
+          # 并且同时带 latest 和版本号，两种写法都能跑。
+          docker tag onpaper:ci "${IMG}:latest"
+          TAGS="${IMG}:latest"
+          if [ "$VER" != "latest" ]; then
+            docker tag onpaper:ci "${IMG}:${VER}"
+            TAGS="$TAGS ${IMG}:${VER}"
+          fi
+          # $TAGS 故意不加引号：要按空格拆成多个参数传给 docker save
+          docker save $TAGS | gzip -9 > onpaper-image.tar.gz
           ls -lh onpaper-image.tar.gz
+          echo "load 后的镜像名：$TAGS"
 
       - name: 上传镜像制品
         if: github.event_name != 'pull_request'
