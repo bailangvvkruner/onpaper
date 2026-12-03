@@ -626,6 +626,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// 浏览量落盘：累加到 `views` 字段，不碰其它字段。
+    /// 以前浏览量只活在进程内存里，重启就归零、卡片恒显 0。
+    #[test]
+    fn add_views_accumulates_without_touching_other_fields() {
+        let (store, dir) = temp_store("views");
+        let mut post = sample("viewed");
+        post.views = 10;
+        post.content = "原始正文".to_string();
+        store.put_post(&post).unwrap();
+
+        let n = store
+            .add_views(&[(post.id.clone(), 7), ("missing-id".to_string(), 3)])
+            .unwrap();
+        assert_eq!(n, 1, "只有真实存在的记录才计数");
+
+        let back = store.get_post(&post.id).unwrap().unwrap();
+        assert_eq!(back.views, 17);
+        assert_eq!(back.content, "原始正文", "落盘浏览量不该动正文");
+        assert_eq!(back.title, post.title);
+
+        // 空批次不该开事务
+        assert_eq!(store.add_views(&[]).unwrap(), 0);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// 同一批次里改名：旧 slug 映射必须被清掉，不能留下两个地址指向同一篇。
     #[test]
     fn batch_apply_drops_stale_slug_when_renaming() {
