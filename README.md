@@ -266,6 +266,11 @@ docker run -d --name onpaper -p 8080:8080 -v onpaper-data:/data \
 每次 `main` 推送和 `v*` 标签都会自动构建并推送到 `ghcr.io`，同时把
 `docker save` 的镜像包作为 Actions 制品（`onpaper-image-<sha>`）留存 30 天。
 
+> 如果 `docker pull` 报 `denied` / `manifest unknown`，说明包还是私有可见性。
+> 在 `https://github.com/users/<你的用户名>/packages/container/onpaper/settings`
+> 里把 Visibility 改成 **Public** 即可（只需改一次，之后推送沿用）。
+> 不想公开也可以先 `docker login ghcr.io -u <用户名>`（用带 `read:packages` 的 PAT）。
+
 打开 `http://localhost:8080`，后台在 `/admin`。
 
 > **首次启动会随机生成管理员密码**，打印在日志里（搜「初始密码」），
