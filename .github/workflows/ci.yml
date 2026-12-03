@@ -54,7 +54,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: test
     permissions:
-      contents: read
+      contents: write
       # 推 ghcr.io 只需要 GITHUB_TOKEN，不需要 Docker Hub 账号
       packages: write
     steps:
@@ -128,15 +128,18 @@ jobs:
           done
 
       - name: 把包设为公开（否则匿名 docker pull 会 404）
-        if: github.event_name != 'pull_request'
+        # 只在发版时试一次：main 每次推都试会把日志刷满 warning，而且
+        # 用户账号下的包这一步本来就改不动（见下面的说明）。
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # GHCR 的包默认是 private。仓库是 public 而包是 private 时，
           # README 里写的 `docker pull ghcr.io/…` 对任何外部用户都不成立。
           #
-          # 注意：用户账号（而非组织）名下的 GHCR 包，GITHUB_TOKEN 通常没有
-          # 权限改可见性，这里多半会拿到 404 —— 那种情况只需在网页上手动改一次：
+          # 用户账号（而非组织）名下的 GHCR 包，GITHUB_TOKEN 没有权限改可见性，
+          # 这里实测稳定返回 404。改不了也没关系 —— 镜像包会作为 Release 附件
+          # 提供免登录下载，见下一步。想用 docker pull 的话手动改一次：
           #   https://github.com/users/<owner>/packages/container/<pkg>/settings
           # 改成 Public 之后，后续推送都沿用该可见性，不用再管。
           pkg="${GITHUB_REPOSITORY#*/}"
@@ -149,7 +152,7 @@ jobs:
           if [ "$code" = "200" ]; then
             echo "已设为 public"
           else
-            echo "::warning::包仍是私有。手动改一次即可：https://github.com/users/${GITHUB_REPOSITORY%%/*}/packages/container/${pkg}/settings"
+            echo "::notice::包仍是私有（用户账号下的包不允许 token 改可见性）。这不影响使用：镜像包已作为 Release 附件提供。"
           fi
 
       - name: 导出镜像为制品（可离线 docker load）
@@ -167,3 +170,35 @@ jobs:
           path: onpaper-image.tar.gz
           retention-days: 30
           if-no-files-found: error
+
+      - name: 挂到 Release（免登录、长期可下载）
+        # Actions 制品需要登录才能下、30 天就过期；GHCR 的包又默认私有。
+        # Release 附件是唯一「谁都能下、不会过期」的通道，所以这里再传一份。
+        # main 推送用固定文件名挂到 latest 这个 tag 上，README 里的地址就永远有效。
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+            ASSET="onpaper-image-${TAG}.tar.gz"
+            TITLE="OnPaper ${TAG}"
+          else
+            TAG="latest"
+            ASSET="onpaper-image-latest.tar.gz"
+            TITLE="最新构建（跟随 main）"
+          fi
+          mv onpaper-image.tar.gz "$ASSET"
+          ls -lh "$ASSET"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，覆盖附件"
+          else
+            gh release create "$TAG" \
+              --title "$TITLE" \
+              --notes "镜像包见下方附件。\`docker load -i ${ASSET}\` 之后即可运行，不需要任何权限。" \
+              --target "${{ github.sha }}"
+          fi
+          gh release upload "$TAG" "$ASSET" --clobber
+          echo "下载地址：${{ github.server_url }}/${{ github.repository }}/releases/download/${TAG}/${ASSET}"

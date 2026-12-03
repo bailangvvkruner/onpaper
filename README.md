@@ -263,13 +263,34 @@ docker run -d --name onpaper -p 8080:8080 -v onpaper-data:/data \
 ```
 
 镜像基于 **Alpine + musl 静态链接**（约 20MB，二进制自包含，不依赖目标机的 loader），
-每次 `main` 推送和 `v*` 标签都会自动构建并推送到 `ghcr.io`，同时把
-`docker save` 的镜像包作为 Actions 制品（`onpaper-image-<sha>`）留存 30 天。
+每次 `main` 推送和 `v*` 标签都会自动构建并推送到 `ghcr.io`。
 
-> 如果 `docker pull` 报 `denied` / `manifest unknown`，说明包还是私有可见性。
-> 在 `https://github.com/users/<你的用户名>/packages/container/onpaper/settings`
-> 里把 Visibility 改成 **Public** 即可（只需改一次，之后推送沿用）。
-> 不想公开也可以先 `docker login ghcr.io -u <用户名>`（用带 `read:packages` 的 PAT）。
+#### 拉不到镜像怎么办
+
+GHCR 的包**默认是私有的**，而「改成公开」这个开关只有包的主人在网页上点得动 ——
+GitHub 不允许任何 token 改用户账号下包的可见性（`PATCH /user/packages/...` 一律 404）。
+所以有两种用法：
+
+**A. 完全不用管可见性（推荐）**：直接从 Release 下载镜像包，`docker load` 进来。
+公开仓库的 Release 附件任何人（含未登录）都能下，且不会过期：
+
+```bash
+# 始终指向 main 的最新构建，地址固定，不用跟着版本号改
+curl -LO https://github.com/q815881722/onpaper/releases/download/latest/onpaper-image-latest.tar.gz
+docker load -i onpaper-image-latest.tar.gz
+docker run -d --name onpaper -p 8080:8080 -v onpaper-data:/data \
+  ghcr.io/q815881722/onpaper:latest
+```
+
+想固定某个版本，把文件名换成 `onpaper-image-v0.4.3.tar.gz`、目录里的 `latest`
+换成 `v0.4.3` 即可（每个 `v*` 标签的 Release 都会自动附一份）。
+
+**B. 让 `docker pull` 直接可用**：去
+`https://github.com/users/<用户名>/packages/container/onpaper/settings`
+把 **Visibility** 改成 **Public**（改一次，之后所有推送沿用）。
+
+> 只想自己用、不想公开也完全可以：`docker login ghcr.io -u <用户名>`（用带
+> `read:packages` 的 PAT）之后就能拉私有包。
 
 打开 `http://localhost:8080`，后台在 `/admin`。
 
@@ -317,9 +338,16 @@ cargo build --release
 
 ### 6.1 Docker（推荐）
 
-多阶段构建：`rust:1.100-alpine` 编译出 **musl 静态链接**的二进制（`RUSTFLAGS=-C target-feature=+crt-static`，
-构建期用 `file` 断言 `statically linked`），`alpine:3.21` 运行。
-镜像约 20MB（原来基于 debian-slim 是 80MB 起），容器以 UID `10001` 非 root 运行，带 `HEALTHCHECK`（用 busybox 的 `wget`，不装 curl）。
+多阶段构建：`rust:1.100-slim-bookworm` **交叉编译到 `x86_64-unknown-linux-musl`**，
+`alpine:3.21` 运行。产物是真正自包含的静态二进制（`file` 报 `statically linked`，
+构建期有断言把关），镜像约 20MB（原来基于 debian-slim 是 80MB 起）。
+容器以 UID `10001` 非 root 运行，带 `HEALTHCHECK`（用 busybox 的 `wget`，不装 curl）。
+
+> 为什么不在 `rust:alpine` 里直接编：proc-macro 必须是 dylib，而 musl target
+> 不支持 dylib crate type，会报 `cannot produce proc-macro ... does not support
+> these crate types`。交叉编译时 proc-macro 按宿主 gnu 构建，只有最终产物落到
+> musl，两个目标都不将就。另外 `+crt-static` 要配 `relocation-model=static`
+> 才生效，否则 PIE 仍会写进 interpreter。
 
 ```bash
 docker compose up -d --build     # 首次启动
