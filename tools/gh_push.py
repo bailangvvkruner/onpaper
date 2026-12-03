@@ -25,6 +25,22 @@ API = "https://api.github.com"
 
 
 def token():
+    """token 来源优先级：环境变量 → tools/.gh-token → git 凭据管理器。
+
+    以前只读凭据管理器：Windows 上那份凭据会随时间失效，
+    而脚本报的却是「Bad credentials」，看着像 token 本身坏了。
+    本地还有一份 tools/.gh-token（已在 .gitignore 里），
+    两个都试，任何一个能用就继续。
+    """
+    env = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if env and env.strip():
+        return env.strip()
+    local = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".gh-token")
+    if os.path.exists(local):
+        with open(local, "r", encoding="utf-8") as f:
+            text = f.read().strip()
+        if text:
+            return text
     p = subprocess.run(
         ["git", "credential", "fill"],
         input="protocol=https\nhost=github.com\n\n",
@@ -32,7 +48,7 @@ def token():
     )
     fields = dict(line.split("=", 1) for line in p.stdout.strip().splitlines() if "=" in line)
     if "password" not in fields:
-        sys.exit("凭据管理器里没有 github.com 的密码/token")
+        sys.exit("没有可用 token：请设置 GITHUB_TOKEN，或写入 tools/.gh-token")
     return fields["password"]
 
 

@@ -601,7 +601,7 @@ fn import_xml(xml: &str) -> Result<Bundle> {
     let lower = xml.to_ascii_lowercase();
     let is_wxr = lower.contains("wp:post_type") || lower.contains("wordpress");
     let tag = if lower.contains("<item") { "item" } else { "entry" };
-    let items = split_elements(xml, tag);
+    let items = split_elements(xml, &lower, tag);
     if items.is_empty() {
         return Err(anyhow!("XML 里没有找到 item 或 entry"));
     }
@@ -615,45 +615,49 @@ fn import_xml(xml: &str) -> Result<Bundle> {
     let mut bundle = Bundle::new(source);
 
     for item in &items {
+        // 每篇只小写一次，后面所有取标签都复用这一份。
+        // 以前 element_text 每次调用都重来一遍，一篇 5KB 的 item 要被
+        // 小写化十几次 —— 万篇导出光这一项就是几百 MB 的无谓分配。
+        let item_lower = item.to_ascii_lowercase();
         if is_wxr {
-            let post_type = element_text(item, "wp:post_type").unwrap_or_default();
+            let post_type = element_text(item, &item_lower, "wp:post_type").unwrap_or_default();
             if matches!(post_type.trim(), "attachment" | "nav_menu_item" | "revision") {
                 continue;
             }
         }
-        let title = element_text(item, "title").map(|s| strip_tags(&s)).unwrap_or_default();
-        let content = element_text(item, "content:encoded")
-            .or_else(|| element_text(item, "content"))
-            .or_else(|| element_text(item, "description"))
+        let title = element_text(item, &item_lower, "title").map(|s| strip_tags(&s)).unwrap_or_default();
+        let content = element_text(item, &item_lower, "content:encoded")
+            .or_else(|| element_text(item, &item_lower, "content"))
+            .or_else(|| element_text(item, &item_lower, "description"))
             .unwrap_or_default();
         if title.trim().is_empty() && content.trim().is_empty() {
             continue;
         }
-        let slug_raw = element_text(item, "wp:post_name")
-            .or_else(|| element_text(item, "link"))
-            .or_else(|| element_attr(item, "link", "href"))
+        let slug_raw = element_text(item, &item_lower, "wp:post_name")
+            .or_else(|| element_text(item, &item_lower, "link"))
+            .or_else(|| element_attr(item, &item_lower, "link", "href"))
             .unwrap_or_default();
-        let date_raw = element_text(item, "wp:post_date")
-            .or_else(|| element_text(item, "pubDate"))
-            .or_else(|| element_text(item, "published"))
-            .or_else(|| element_text(item, "updated"))
+        let date_raw = element_text(item, &item_lower, "wp:post_date")
+            .or_else(|| element_text(item, &item_lower, "pubDate"))
+            .or_else(|| element_text(item, &item_lower, "published"))
+            .or_else(|| element_text(item, &item_lower, "updated"))
             .unwrap_or_default();
-        let status_raw = element_text(item, "wp:status").unwrap_or_default().to_ascii_lowercase();
+        let status_raw = element_text(item, &item_lower, "wp:status").unwrap_or_default().to_ascii_lowercase();
         let status = match status_raw.as_str() {
             "draft" | "pending" | "private" | "future" => STATUS_DRAFT,
             _ => STATUS_PUBLISHED,
         };
-        let kind = if element_text(item, "wp:post_type").as_deref() == Some("page") {
+        let kind = if element_text(item, &item_lower, "wp:post_type").as_deref() == Some("page") {
             KIND_PAGE
         } else {
             KIND_POST
         };
-        let tags = xml_categories(item);
+        let tags = xml_categories(item, &item_lower);
         let mut post = Post {
             id: crate::store::new_id(),
             slug: slug_of(&slug_raw),
             title: title.trim().to_string(),
-            excerpt: element_text(item, "excerpt:encoded")
+            excerpt: element_text(item, &item_lower, "excerpt:encoded")
                 .map(|s| strip_tags(&s))
                 .unwrap_or_default(),
             content,
@@ -680,8 +684,8 @@ fn import_xml(xml: &str) -> Result<Bundle> {
     Ok(bundle)
 }
 
-fn split_elements(xml: &str, tag: &str) -> Vec<String> {
-    let lower = xml.to_ascii_lowercase();
+/// `lower` 是调用方已经算好的整份文档小写副本，这里不再重复分配。
+fn split_elements(xml: &str, lower: &str, tag: &str) -> Vec<String> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
     let mut out = Vec::new();
@@ -708,8 +712,7 @@ fn split_elements(xml: &str, tag: &str) -> Vec<String> {
     out
 }
 
-fn element_text(xml: &str, tag: &str) -> Option<String> {
-    let lower = xml.to_ascii_lowercase();
+fn element_text(xml: &str, lower: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
     let mut from = 0usize;
@@ -732,8 +735,7 @@ fn element_text(xml: &str, tag: &str) -> Option<String> {
     None
 }
 
-fn element_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
-    let lower = xml.to_ascii_lowercase();
+fn element_attr(xml: &str, lower: &str, tag: &str, attr: &str) -> Option<String> {
     let open = format!("<{tag}");
     let start = lower.find(&open)?;
     let end = lower[start..].find('>')?;
@@ -758,8 +760,7 @@ fn cdata_or_text(raw: &str) -> String {
     smart::decode_entities(trimmed)
 }
 
-fn xml_categories(item: &str) -> Vec<String> {
-    let lower = item.to_ascii_lowercase();
+fn xml_categories(item: &str, lower: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut from = 0usize;
     while let Some(pos) = lower[from..].find("<category") {

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::path::{Path, PathBuf};
@@ -120,10 +120,23 @@ pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
 }
 
 fn etag_of(data: &[u8]) -> String {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    data.hash(&mut hasher);
-    data.len().hash(&mut hasher);
+    // 用本文件里的 FastHasher 而不是 DefaultHasher：后者是 SipHash，
+    // 每篇正文都要过一遍，改稿后的全量预热里这一项能占到肉眼可见的比例。
+    // ETag 只用于协商，不做安全边界，抗碰撞强度按 64 位足够。
+    let mut hasher = FastHasher::default();
+    hasher.write(data);
+    hasher.write_u64(data.len() as u64);
     format!("\"{:x}-{:x}\"", hasher.finish(), data.len())
+}
+
+/// HTTP-date（IMF-fixdate）。`Last-Modified` / `If-Modified-Since` 用的就是它。
+/// 只在页面构建时算一次，烘进响应头模板，命中路径零开销。
+fn http_date(ts: i64) -> String {
+    use chrono::TimeZone;
+    match chrono::Utc.timestamp_opt(ts, 0).single() {
+        Some(dt) => dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+        None => String::new(),
+    }
 }
 
 fn pick_encoding(headers: &HeaderMap) -> &'static str {
@@ -239,6 +252,9 @@ impl BuildHasher for FastHash {
 pub struct CachedPage {
     pub etag: String,
     pub modified: i64,
+    /// `Last-Modified` 的头部形态。以前 `modified` 只存不输出，
+    /// 那套 `updated_at` 计算纯属白算，客户端也少了一层不依赖 ETag 的协商。
+    last_modified: Option<HeaderValue>,
     /// 构建这份页面时站点的数据代际。改稿会 `bump_generation()`，
     /// 旧代际的页面在 `insert` 时被丢弃 —— 否则「请求在 clear 之前
     /// 拿到旧数据、渲染完才写回」会把刚发布的新内容覆盖成旧的。
@@ -293,6 +309,12 @@ impl CachedPage {
         let etag = etag_of(&identity);
         let etag_value = HeaderValue::from_str(&etag)
             .unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
+        // modified == 0 表示「没有可靠时间戳」（搜索页、robots 之类），此时不发 Last-Modified
+        let last_modified = if modified > 0 {
+            HeaderValue::from_str(&http_date(modified)).ok()
+        } else {
+            None
+        };
         let doc = content_type.starts_with("text/html");
         let headers = {
             let build = |encoding: Option<&'static str>| {
@@ -312,6 +334,9 @@ impl CachedPage {
                 if let Some(e) = encoding {
                     h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(e));
                 }
+                if let Some(lm) = &last_modified {
+                    h.insert(header::LAST_MODIFIED, lm.clone());
+                }
                 bake_security_headers(&mut h, doc);
                 h
             };
@@ -322,12 +347,16 @@ impl CachedPage {
             let mut h = HeaderMap::with_capacity(12);
             h.insert(header::ETAG, etag_value.clone());
             h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+            if let Some(lm) = &last_modified {
+                h.insert(header::LAST_MODIFIED, lm.clone());
+            }
             bake_security_headers(&mut h, doc);
             h
         };
         Self {
             etag,
             modified,
+            last_modified,
             gen: generation(),
             identity,
             br,
@@ -346,11 +375,12 @@ impl CachedPage {
         if let Some(inm) = if_none_match(headers) {
             let clean = inm.trim().trim_start_matches("W/");
             if clean == self.etag {
-                let mut res = Response::new(Body::empty());
-                *res.status_mut() = StatusCode::NOT_MODIFIED;
-                *res.headers_mut() = self.not_modified.clone();
-                return res;
+                return self.not_modified_response();
             }
+        } else if self.ims_matches(headers) {
+            // 客户端没带 ETag、但回传了我们发的 Last-Modified：同样可以 304。
+            // RFC 9110 规定 If-None-Match 优先，所以只在 INM 缺失时才看它。
+            return self.not_modified_response();
         }
 
         let encoding = if self.compressed { pick_encoding(headers) } else { "identity" };
@@ -363,6 +393,32 @@ impl CachedPage {
         let mut res = Response::new(Body::from(body));
         *res.status_mut() = status;
         *res.headers_mut() = tmpl.clone();
+        res
+    }
+
+    /// `If-Modified-Since` 只做**逐字节精确匹配**。
+    ///
+    /// 客户端/反代回传的就是我们发出的那串 Last-Modified，比较字符串即可，
+    /// 不需要在命中路径上解析日期（解析要建 `DateTime`、做时区换算）。
+    /// 格式不同但语义相同的日期只会退化成 200 —— 少一次 304，永远不会错。
+    fn ims_matches(&self, headers: &HeaderMap) -> bool {
+        let Some(lm) = self.last_modified.as_ref() else {
+            return false;
+        };
+        match headers
+            .get(header::IF_MODIFIED_SINCE)
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(raw) => raw.trim().as_bytes() == lm.as_bytes(),
+            None => false,
+        }
+    }
+
+    #[inline]
+    fn not_modified_response(&self) -> Response {
+        let mut res = Response::new(Body::empty());
+        *res.status_mut() = StatusCode::NOT_MODIFIED;
+        *res.headers_mut() = self.not_modified.clone();
         res
     }
 }
@@ -1063,6 +1119,12 @@ pub fn error_page_lang(
     lang: crate::i18n::Lang,
     message: &str,
 ) -> Response {
+    // 5xx 在这里留一行日志：这是唯一「知道真实原因」的地方，
+    // 而它天然是冷路径（正常请求不会进来），不必在中间件里为每个
+    // 命中请求多付一次 `Uri` 克隆。
+    if status.is_server_error() {
+        tracing::error!(target: "onpaper::http", status = status.as_u16(), "{message}");
+    }
     let body = format!(
         "<!DOCTYPE html><html lang=\"{lang}\"><head><meta charset=\"utf-8\"><title>{code}</title>\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
@@ -1406,5 +1468,61 @@ mod tests {
             THREADS, PER, o, n, o / n
         );
         assert!(n < o * 2.0, "分片无锁读不应比全局锁更慢");
+    }
+
+    /// `modified` 以前只存不输出，那套 `updated_at` 计算纯属白算。
+    /// 现在必须真的写进 Last-Modified，并在客户端回传时给出 304。
+    #[test]
+    fn last_modified_is_emitted_and_honoured() {
+        let page = CachedPage::new(
+            "<p>正文</p>".to_string(),
+            1_700_000_000,
+            "public, max-age=60",
+        );
+        let res = page.respond(&HeaderMap::new());
+        let lm = res
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .expect("响应必须带 Last-Modified")
+            .clone();
+        assert_eq!(lm.to_str().unwrap(), "Tue, 14 Nov 2023 22:13:20 GMT");
+
+        // 客户端原样回传 → 304
+        let mut h = HeaderMap::new();
+        h.insert(header::IF_MODIFIED_SINCE, lm);
+        assert_eq!(page.respond(&h).status(), StatusCode::NOT_MODIFIED);
+
+        // 时间不同 → 老实回 200（宁可少一次 304，也不能给错内容）
+        let mut h2 = HeaderMap::new();
+        h2.insert(
+            header::IF_MODIFIED_SINCE,
+            HeaderValue::from_static("Wed, 15 Nov 2023 00:00:00 GMT"),
+        );
+        assert_eq!(page.respond(&h2).status(), StatusCode::OK);
+    }
+
+    /// If-None-Match 优先于 If-Modified-Since（RFC 9110）。
+    #[test]
+    fn etag_wins_over_modified_since() {
+        let page = CachedPage::new("<p>正文</p>".to_string(), 1_700_000_000, "public, max-age=60");
+        let mut h = HeaderMap::new();
+        h.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"nope\""));
+        h.insert(
+            header::IF_MODIFIED_SINCE,
+            HeaderValue::from_static("Tue, 14 Nov 2023 22:13:20 GMT"),
+        );
+        // ETag 对不上就该回 200，不能因为时间戳撞上就 304
+        assert_eq!(page.respond(&h).status(), StatusCode::OK);
+    }
+
+    /// 没有可靠时间戳的页面（搜索页、robots）不发 Last-Modified。
+    #[test]
+    fn last_modified_absent_when_unknown() {
+        let page = CachedPage::new("<p>搜索</p>".to_string(), 0, "no-store");
+        assert!(page
+            .respond(&HeaderMap::new())
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .is_none());
     }
 }

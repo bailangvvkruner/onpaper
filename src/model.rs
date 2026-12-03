@@ -199,7 +199,9 @@ pub struct SearchDoc {
     pub title: String,
     pub title_lower: String,
     pub excerpt: String,
-    pub date_text: String,
+    /// 只留时间戳。日期文案随语言变化（8 门语言各一套格式），
+    /// 建索引时算一份固定中文纯属白做——每次改稿 reload 都要为 N 篇
+    /// 各做一次时区换算 + `format!`，而搜索时反正要按当前语言重算。
     pub ts: i64,
     pub plain: String,
     pub haystack: String,
@@ -231,7 +233,6 @@ impl SearchDoc {
             title: post.title.clone(),
             title_lower,
             excerpt: post.excerpt.clone(),
-            date_text: crate::util::fmt_date_zh(post.sort_ts()),
             ts: post.sort_ts(),
             plain,
             haystack,

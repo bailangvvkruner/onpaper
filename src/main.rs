@@ -70,6 +70,11 @@ pub struct Inner {
     pub login: Arc<guard::LoginGuard>,
     pub shield: Arc<guard::Shield>,
     pub views: Arc<views::ViewCounter>,
+    /// 浏览量落盘的串行闸门。
+    /// 定时任务与退出路径都会「快照 → 写库 → 扣减」，两条路径若同时跑，
+    /// 同一批增量会被写两遍（DB 多算），扣减也会互相踩。
+    /// 只在这两条冷路径上取锁，命中路径完全不碰。
+    pub views_flush: std::sync::Mutex<()>,
     /// `base_url()` 的缓存：稳态下只做一次原子装载（Arc 克隆），零分配。
     /// 只在启动与改稿后重算（`refresh_base_url`），不在请求路径上。
     /// 用 `String` 而不是 `str`：`ArcSwap` 的 `RefCnt` 要求 `Sized`。
@@ -144,7 +149,7 @@ impl AppState {
         };
         let origin = origin_of(raw);
         // 后台把地址改成 https 之后，缓存里的安全头要立刻带上 HSTS
-        render::set_secure(self.cfg.secure || origin.starts_with("https://"));
+        render::set_secure(self.cfg.secure || is_https(&origin));
         self.base_url_cell.store(Arc::new(origin));
     }
 
@@ -161,7 +166,7 @@ impl AppState {
             return true;
         }
         let base = self.base_url();
-        if base.starts_with("https://") {
+        if is_https(&base) {
             return true;
         }
         if self.cfg.trust_proxy {
@@ -204,6 +209,18 @@ fn origin_of(raw: &str) -> String {
     }
 }
 
+/// 判断一个 origin 是不是 https。
+///
+/// 不区分大小写：RFC 3986 规定 scheme 大小写不敏感，`HTTPS://` 完全合法。
+/// 只比较小写字面量会让这种地址被判成 http —— Cookie 漏掉 `Secure`、
+/// HSTS 也不发，等于悄悄降级。
+fn is_https(origin: &str) -> bool {
+    origin
+        .get(..8)
+        .map(|head| head.eq_ignore_ascii_case("https://"))
+        .unwrap_or(false)
+}
+
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
@@ -219,7 +236,10 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "onpaper=info,tower_http=warn".into()),
+                // 以前这里还挂着 `tower_http=warn`，但项目并不依赖 tower-http，
+                // 也从没接过 TraceLayer —— 纯死配置。异常响应现在由
+                // `security_headers` 中间件自己记（见那里的注释）。
+                .unwrap_or_else(|_| "onpaper=info".into()),
         )
         .with_target(false)
         .compact()
@@ -260,7 +280,11 @@ async fn run() -> anyhow::Result<()> {
     // 默认留空：监听地址不等于对外地址，拿它拼绝对链接会把源站坐标写进 RSS
     let base_url = env_or("ONPAPER_BASE_URL", "");
     let admin_user = env_or("ONPAPER_ADMIN_USER", "admin");
-    let admin_pass = std::env::var("ONPAPER_ADMIN_PASS").ok();
+    // 空字符串按「没设」处理：docker compose 里 `${ONPAPER_ADMIN_PASS:-}`
+    // 在未配置时就会传进来一个空串，若当成真实密码，管理员密码就是空的。
+    let admin_pass = std::env::var("ONPAPER_ADMIN_PASS")
+        .ok()
+        .filter(|p| !p.trim().is_empty());
 
     let store = store::Store::open(&data_dir)?;
     let settings = store::ensure_settings(&store)?;
@@ -305,7 +329,7 @@ async fn run() -> anyhow::Result<()> {
     let assets = render::Assets::load(&assets_dir)?;
     let media_index = Arc::new(media::MediaIndex::load(&data_dir));
     // HTTPS 也可能由反向代理终止，此时 base_url 为空也要能给 Cookie 加 Secure
-    let secure = env_flag("ONPAPER_SECURE") || base_url.starts_with("https://");
+    let secure = env_flag("ONPAPER_SECURE") || is_https(&base_url);
     // 缓存页的响应头在构造时就要知道要不要加 HSTS，这里先定下来
     render::set_secure(secure);
 
@@ -335,6 +359,7 @@ async fn run() -> anyhow::Result<()> {
             env_or("ONPAPER_RATE_ASSETS", "2400").parse().unwrap_or(2400),
         ),
         views: Arc::new(views::ViewCounter::new()),
+        views_flush: std::sync::Mutex::new(()),
         base_url_cell: Arc::new(ArcSwap::from_pointee(String::new())),
         started: Instant::now(),
     }));
@@ -367,22 +392,17 @@ async fn run() -> anyhow::Result<()> {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticker.tick().await;
-                let snapshot = state.views.snapshot();
-                if snapshot.is_empty() {
-                    continue;
-                }
-                let store = state.store.clone();
-                let batch = snapshot.clone();
-                match tokio::task::spawn_blocking(move || store.add_views(&batch)).await {
-                    Ok(Ok(n)) => {
-                        state.views.settle(&snapshot);
-                        if n > 0 {
-                            tracing::debug!("浏览量已落盘 {n} 篇");
-                        }
+                let st = state.clone();
+                // 整个「快照 → 写库 → 扣减」在 blocking 线程里一次做完，
+                // 并且和退出路径共用同一把闸门：两条路径同时跑会把同一批
+                // 增量写两遍（DB 多算），扣减也会互相踩。
+                let _ = tokio::task::spawn_blocking(move || {
+                    let n = flush_views(&st);
+                    if n > 0 {
+                        tracing::debug!("浏览量已落盘 {n} 篇");
                     }
-                    Ok(Err(err)) => tracing::warn!("浏览量落盘失败: {err:#}"),
-                    Err(err) => tracing::warn!("浏览量落盘任务失败: {err}"),
-                }
+                })
+                .await;
             }
         });
     }
@@ -502,6 +522,7 @@ async fn run() -> anyhow::Result<()> {
 
     tracing::info!("──────────────────────────────────────────");
     tracing::info!("  纸上 · OnPaper 已启动");
+    tracing::info!("  版本      v{}", env!("CARGO_PKG_VERSION"));
     tracing::info!("  监听      http://{addr}");
     tracing::info!("  数据目录  {}", data_dir.display());
     tracing::info!("  站点标题  {}", settings.title);
@@ -524,20 +545,51 @@ async fn run() -> anyhow::Result<()> {
     .await?;
 
     tracing::info!("服务已优雅退出");
-    // 退出前把剩在内存里的浏览量落盘，避免最后几分钟的计数白丢
-    let snapshot = state.views.snapshot();
-    if !snapshot.is_empty() {
-        if let Err(err) = state.store.add_views(&snapshot) {
-            tracing::warn!("退出前落盘浏览量失败: {err:#}");
-        }
+    // 退出前把剩在内存里的浏览量落盘，避免最后几分钟的计数白丢。
+    // 走同一个 flush_views：定时任务可能正卡在写库上，这里会等它做完再快照，
+    // 不会把同一批增量写两遍。
+    let flushed = flush_views(&state);
+    if flushed > 0 {
+        tracing::info!("退出前落盘浏览量 {flushed} 篇");
     }
     Ok(())
+}
+
+/// 把内存里的浏览量增量落盘，成功后扣减已落盘部分。
+///
+/// 定时任务（每 5 分钟）与退出路径共用这一个入口，靠 `views_flush`
+/// 串行化 —— 否则两轮快照各扣一次，`settle` 就会越界（见那里的注释）。
+/// 只在这两条冷路径上取锁，命中路径完全不碰。
+fn flush_views(state: &AppState) -> usize {
+    let _guard = match state.views_flush.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let snapshot = state.views.snapshot();
+    if snapshot.is_empty() {
+        return 0;
+    }
+    match state.store.add_views(&snapshot) {
+        Ok(n) => {
+            state.views.settle(&snapshot);
+            n
+        }
+        Err(err) => {
+            tracing::warn!("浏览量落盘失败: {err:#}");
+            0
+        }
+    }
 }
 
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
+    // SIGTERM 只有 Unix 有（systemctl stop / docker stop 发的都是它）。
+    // `tokio::signal::unix` 整个模块在 Windows 目标下不存在，不包 cfg 就是
+    // `could not find unix in signal` —— CI 只跑 ubuntu-latest，正好把这个问题盖住，
+    // 但本地 Windows 连 `cargo check` 都过不去。
+    #[cfg(unix)]
     let terminate = async {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             Ok(mut sig) => {
@@ -546,6 +598,10 @@ async fn shutdown_signal() {
             Err(_) => std::future::pending::<()>().await,
         }
     };
+    // Windows 没有等价物：ctrl_c 已经覆盖 Ctrl+C / 关闭控制台窗口
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
@@ -633,5 +689,27 @@ async fn security_headers(
             headers.insert(HeaderName::from_static("server-timing"), value);
         }
     }
+    // 这里**不做**异常响应日志：`next.run(req)` 已经把请求移走，要记路径
+    // 就得每请求 clone 一次 `Uri`（一次引用计数自增），而 200 命中路径
+    // 占了 99.9% 的流量。429 由 `guard` 自己记（它本来就有 ip/path），
+    // 5xx 由 `render::error_page_lang` 记（那里有真实原因），都是冷路径。
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_https;
+
+    /// scheme 大小写不敏感（RFC 3986）。只比小写字面量会让 `HTTPS://…`
+    /// 被判成 http —— Cookie 漏掉 Secure、HSTS 也不发，等于悄悄降级。
+    #[test]
+    fn https_scheme_is_case_insensitive() {
+        assert!(is_https("https://example.com"));
+        assert!(is_https("HTTPS://example.com"));
+        assert!(is_https("HtTpS://example.com:8443"));
+        assert!(!is_https("http://example.com"));
+        assert!(!is_https("//example.com"));
+        assert!(!is_https(""));
+        assert!(!is_https("https:/"));
+    }
 }

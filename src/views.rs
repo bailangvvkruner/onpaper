@@ -125,17 +125,25 @@ impl ViewCounter {
 
     /// 持久化成功后，把已经落盘的增量减掉。
     ///
-    /// 先快照再落盘、落盘后再扣减：这中间的浏览会被下一次快照带上，
-    /// 不会丢；扣减用 `fetch_sub`，即使中途有人 ++ 也只是少扣一点，
-    /// 下轮补上，绝不会把计数扣成负数（`fetch_sub` 按值减，可能瞬时为负，
-    /// 但下一轮会把多扣的补回来，长期不会漂移）。
-    /// 严格说这要求落盘值 >= 快照值，我们传的是快照，成立。
+    /// **必须用饱和减法**：计数是 `u64`，`fetch_sub` 越界不是变成 0，
+    /// 而是回绕成 `u64::MAX - n`（一个 20 位数字）。页面模板只在 `== 0`
+    /// 时隐藏，`top()` 的 `> 0` 过滤也拦不住 —— 回绕值是正数，
+    /// 于是必然把一个天文数字显示出来。
+    ///
+    /// 「落盘值一定 >= 当前计数」这个前提并不成立：落盘慢于一轮 tick、
+    /// 或退出路径与定时任务各扣一次，都会越界。所以这里不赌前提。
+    /// CAS 只在落盘路径（5 分钟一次）跑，命中路径仍然是一次纯自增。
     pub fn settle(&self, snapshot: &[(String, u64)]) {
         for (id, n) in snapshot {
+            if *n == 0 {
+                continue;
+            }
             let shard = self.shard_of(id);
             let map = shard.counts.load();
             if let Some(counter) = map.get(id.as_str()) {
-                counter.fetch_sub(*n, Ordering::Relaxed);
+                let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(*n))
+                });
             }
         }
     }
@@ -144,5 +152,54 @@ impl ViewCounter {
 impl Default for ViewCounter {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ViewCounter;
+
+    /// 落盘扣减必须饱和。
+    ///
+    /// 这是上一轮引入的真 bug：`fetch_sub` 在 `u64` 上越界不会停在 0，
+    /// 而是回绕成 `u64::MAX - n`。模板只在 `== 0` 时隐藏浏览量，
+    /// `top()` 的 `> 0` 过滤也拦不住（回绕值是正数），
+    /// 于是页面上会显示一个 20 位数字。
+    #[test]
+    fn settle_never_wraps_below_zero() {
+        let c = ViewCounter::new();
+        c.bump("a");
+        c.bump("a");
+        assert_eq!(c.of("a"), 2);
+
+        // 快照比当前计数大：模拟「两轮各扣一次」或落盘慢于一轮 tick
+        c.settle(&[("a".to_string(), 100)]);
+        assert_eq!(c.of("a"), 0);
+
+        // 再扣一次也不会回绕
+        c.settle(&[("a".to_string(), 1)]);
+        assert_eq!(c.of("a"), 0);
+        assert!(c.of("a") < 1000, "回绕会把这里变成 1.8e19");
+    }
+
+    /// 正常路径：只扣掉已落盘的部分，落盘之后新增的浏览要留着。
+    #[test]
+    fn settle_keeps_new_bumps() {
+        let c = ViewCounter::new();
+        for _ in 0..3 {
+            c.bump("b");
+        }
+        c.settle(&[("b".to_string(), 2)]);
+        assert_eq!(c.of("b"), 1);
+    }
+
+    /// 快照里出现 0 不该影响任何东西（空增量不该进 CAS）。
+    #[test]
+    fn settle_ignores_zero_and_unknown_ids() {
+        let c = ViewCounter::new();
+        c.bump("c");
+        c.settle(&[("c".to_string(), 0), ("missing".to_string(), 5)]);
+        assert_eq!(c.of("c"), 1);
+        assert_eq!(c.of("missing"), 0);
     }
 }

@@ -4,6 +4,7 @@ data
 .gitignore
 .github
 shots
+docs
 tools
 deploy
 .sync-state.json
@@ -12,6 +13,3 @@ deploy
 .env
 .env.*
 !.env.example
-README.md
-Dockerfile
-docker-compose.yml

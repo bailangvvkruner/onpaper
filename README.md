@@ -246,7 +246,7 @@ tools/          压测、渗透、导入测试、性能与截图脚本
 
 ## 四、跑起来
 
-最快的方式是 Docker，一条命令起来，**默认账号 `admin` / 密码 `admin`**：
+最快的方式是 Docker，一条命令起来：
 
 ```bash
 git clone https://github.com/q815881722/onpaper.git
@@ -254,10 +254,25 @@ cd onpaper
 docker compose up -d --build
 ```
 
+也可以直接拉 CI 构建好的镜像（GitHub Packages，不需要 Docker Hub 账号）：
+
+```bash
+docker pull ghcr.io/q815881722/onpaper:latest
+docker run -d --name onpaper -p 8080:8080 -v onpaper-data:/data \
+  ghcr.io/q815881722/onpaper:latest
+```
+
+镜像基于 **Alpine + musl 静态链接**（约 20MB，二进制没有任何动态依赖），
+每次 `main` 推送和 `v*` 标签都会自动构建并推送到 `ghcr.io`，同时把
+`docker save` 的镜像包作为 Actions 制品（`onpaper-image-<sha>`）留存 30 天。
+
 打开 `http://localhost:8080`，后台在 `/admin`。
 
-> 生产环境请先把默认密码改掉：登录后台 → 设置 → 修改密码。也可以用 `.env` 预先指定
-> （`ONPAPER_ADMIN_PASS=你的密码`，**只在数据库还没有管理员时生效**）。
+> **首次启动会随机生成管理员密码**，打印在日志里（搜「初始密码」），
+> 同时写入容器的 `/data/initial-admin.txt`：
+> `docker compose logs onpaper | grep 初始密码`。
+> 也可以先用 `.env` 指定 `ONPAPER_ADMIN_PASS=你的密码`（**只在数据库还没有管理员时生效**）。
+> 刻意不提供默认口令——写死 `admin` 的镜像上线几分钟就会被扫到。
 
 不用 Docker 就直接编译：
 
@@ -297,7 +312,8 @@ cargo build --release
 
 ### 6.1 Docker（推荐）
 
-多阶段构建：`rust:1.100-slim-bookworm` 编译，`debian:bookworm-slim` 运行。程序本体 7.3 MB，其余基本是 debian-slim 基础层。容器以 UID `10001` 非 root 运行，带 `HEALTHCHECK`。
+多阶段构建：`rust:1.100-alpine` 编译出 **musl 静态链接**的二进制，`alpine:3.21` 运行。
+镜像约 20MB（原来基于 debian-slim 是 80MB 起），容器以 UID `10001` 非 root 运行，带 `HEALTHCHECK`（用 busybox 的 `wget`，不装 curl）。
 
 ```bash
 docker compose up -d --build     # 首次启动
@@ -308,22 +324,22 @@ docker compose down              # 停止，数据仍在卷里
 
 | 项目 | 值 |
 | --- | --- |
-| 默认账号 | `admin` / `admin`（首次启动写入，之后改 `.env` 不生效） |
+| 管理员 | `admin` + **首次启动随机生成的密码**（日志里搜「初始密码」，或看 `/data/initial-admin.txt`） |
 | 端口 | 宿主机 `8080` → 容器 `8080`，改 `.env` 里的 `ONPAPER_PORT` |
 | 数据卷 | 命名卷 `onpaper-data` → 容器 `/data`（redb 数据库 + `uploads/`） |
 | 配置 | 复制 `.env.example` 为 `.env`，改端口/密码/站点地址 |
+| 镜像来源 | `ghcr.io/q815881722/onpaper`（GitHub Packages，不用 Docker Hub） |
 
 不用 compose 也可以直接跑：
 
 ```bash
-docker build -t onpaper:latest .
 docker run -d --name onpaper --restart unless-stopped \
   -p 8080:8080 \
   -v onpaper-data:/data \
-  -e ONPAPER_ADMIN_USER=admin \
-  -e ONPAPER_ADMIN_PASS=admin \
   -e ONPAPER_BASE_URL=http://localhost:8080 \
-  onpaper:latest
+  ghcr.io/q815881722/onpaper:latest
+# 密码看这里：
+docker logs onpaper | grep 初始密码
 ```
 
 **备份**只需要备份卷（或卷里的 `/data`）：

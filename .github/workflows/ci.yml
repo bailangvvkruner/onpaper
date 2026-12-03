@@ -3,12 +3,17 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  # GHCR 的镜像名必须全小写；github.repository 是 owner/repo，这里统一转一次
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
 
 jobs:
   test:
@@ -45,21 +50,44 @@ jobs:
           curl -fsS -o /dev/null -w "订阅 %{http_code}\n" http://127.0.0.1:18099/feed.xml
 
   docker:
-    name: Docker 镜像构建
+    name: Docker 镜像（musl 静态 / 推 GHCR）
     runs-on: ubuntu-latest
     needs: test
+    permissions:
+      contents: read
+      # 推 ghcr.io 只需要 GITHUB_TOKEN，不需要 Docker Hub 账号
+      packages: write
     steps:
       - uses: actions/checkout@v4
 
       - uses: docker/setup-buildx-action@v3
 
-      - name: 构建镜像（不推送）
+      - name: 小写化镜像名
+        id: img
+        # GHCR 只接受全小写的仓库路径，owner 里带大写会直接 403
+        run: echo "name=${IMAGE_NAME,,}" >> "$GITHUB_OUTPUT"
+
+      - name: 生成镜像标签
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.img.outputs.name }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: 构建镜像（先 load 到本地，供冒烟测试）
         uses: docker/build-push-action@v6
         with:
           context: .
           push: false
           load: true
           tags: onpaper:ci
+          labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -74,5 +102,43 @@ jobs:
           done
           curl -fsS http://127.0.0.1:8080/healthz
           curl -fsS -o /dev/null -w "首页 %{http_code}\n" http://127.0.0.1:8080/
+          echo "--- 镜像内的二进制应当是静态链接 ---"
+          docker run --rm --entrypoint /bin/sh onpaper:ci -c \
+            "ls -lh /usr/local/bin/onpaper; ldd /usr/local/bin/onpaper 2>&1 || true"
           docker logs op-ci | tail -20
           docker rm -f op-ci
+
+      - name: 登录 GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 推送到 GHCR（不使用 Docker Hub）
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          echo '${{ steps.meta.outputs.tags }}' | while read -r tag; do
+            [ -z "$tag" ] && continue
+            echo "push $tag"
+            docker tag onpaper:ci "$tag"
+            docker push "$tag"
+          done
+
+      - name: 导出镜像为制品（可离线 docker load）
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          docker save onpaper:ci | gzip -9 > onpaper-image.tar.gz
+          ls -lh onpaper-image.tar.gz
+
+      - name: 上传镜像制品
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: onpaper-image-${{ github.sha }}
+          path: onpaper-image.tar.gz
+          retention-days: 30
+          if-no-files-found: error
