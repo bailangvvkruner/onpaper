@@ -297,10 +297,16 @@ pub fn enhance(html: &str, index: &MediaIndex) -> String {
         let rel = src.trim_start_matches("/uploads/");
         let meta = index.get(rel);
 
-        let mut rebuilt = String::with_capacity(tag.len() + 96);
+        let mut rebuilt = String::with_capacity(tag.len() + 128);
         rebuilt.push_str("<img");
         if !src.is_empty() {
             rebuilt.push_str(&format!(" src=\"{}\"", escape(&src)));
+            // 外链图床普遍开了防盗链：带 Referer 就 403（实测 r2.lovelyy.eu.org
+            // 带任意 Referer 都返回 403，不带才 200）。对方站点靠 no-referrer 绕过，
+            // 我们这里也在渲染层补上，否则导入的文章全是裂图。
+            if src.starts_with("http://") || src.starts_with("https://") {
+                rebuilt.push_str(" referrerpolicy=\"no-referrer\"");
+            }
         }
         if !alt.is_empty() && !tag.contains(" alt=") {
             rebuilt.push_str(&format!(" alt=\"{}\"", escape(&alt)));
@@ -380,4 +386,21 @@ pub fn safe_rel_path(path: &str) -> Option<String> {
         parts.push(part);
     }
     Some(parts.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_images_get_no_referrer() {
+        let idx = MediaIndex::load(std::path::Path::new("/op-no-such-dir-media"));
+        let html = r#"<p><img src="https://r2.example.com/a.png" alt="外部"></p><img src="/uploads/local.png" alt="本地">"#;
+        let out = enhance(html, &idx);
+        assert_eq!(out.matches("referrerpolicy=\"no-referrer\"").count(), 1,
+            "只有外链图需要 no-referrer：{out}");
+        assert!(out.contains("src=\"https://r2.example.com/a.png\""));
+        assert!(out.contains("src=\"/uploads/local.png\""));
+        assert_eq!(out.matches("class=\"md-img\"").count(), 2);
+    }
 }

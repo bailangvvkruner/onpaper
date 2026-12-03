@@ -219,7 +219,7 @@
     box.setAttribute('aria-modal', 'true');
     box.setAttribute('aria-label', T.viewImage);
     box.innerHTML =
-      '<button type="button" class="lightbox-close" aria-label="' + T.close + '">✕</button><img alt="">';
+      '<button type="button" class="lightbox-close" aria-label="' + T.close + '">✕</button><img alt="" referrerpolicy="no-referrer">';
     document.body.appendChild(box);
 
     var big = box.querySelector('img');

@@ -1085,6 +1085,8 @@ button {
 
 .prose img {
   display: block;
+  max-width: 100%;
+  height: auto;
   margin: 1.8em auto;
   border-radius: var(--radius);
   border: 1px solid var(--glass-edge);
@@ -1097,6 +1099,19 @@ button {
   .prose img:hover {
     transform: translateY(-2px) scale(1.004);
     box-shadow: var(--shadow-lg);
+  }
+}
+
+/* 手机端：图片占满内容宽度但不溢出，边距收紧，灯箱留出安全区 */
+@media (max-width: 720px) {
+  .prose img {
+    margin: 1.25em 0;
+    border-radius: calc(var(--radius) * 0.7);
+  }
+
+  .lightbox img {
+    max-width: 96vw;
+    max-height: 82vh;
   }
 }
 
