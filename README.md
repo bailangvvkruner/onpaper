@@ -262,7 +262,7 @@ docker run -d --name onpaper -p 8080:8080 -v onpaper-data:/data \
   ghcr.io/q815881722/onpaper:latest
 ```
 
-镜像基于 **Alpine + musl 静态链接**（约 20MB，二进制没有任何动态依赖），
+镜像基于 **Alpine + musl 静态链接**（约 20MB，二进制自包含，不依赖目标机的 loader），
 每次 `main` 推送和 `v*` 标签都会自动构建并推送到 `ghcr.io`，同时把
 `docker save` 的镜像包作为 Actions 制品（`onpaper-image-<sha>`）留存 30 天。
 
@@ -312,7 +312,8 @@ cargo build --release
 
 ### 6.1 Docker（推荐）
 
-多阶段构建：`rust:1.100-alpine` 编译出 **musl 静态链接**的二进制，`alpine:3.21` 运行。
+多阶段构建：`rust:1.100-alpine` 编译出 **musl 静态链接**的二进制（`RUSTFLAGS=-C target-feature=+crt-static`，
+构建期用 `file` 断言 `statically linked`），`alpine:3.21` 运行。
 镜像约 20MB（原来基于 debian-slim 是 80MB 起），容器以 UID `10001` 非 root 运行，带 `HEALTHCHECK`（用 busybox 的 `wget`，不装 curl）。
 
 ```bash

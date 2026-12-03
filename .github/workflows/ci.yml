@@ -127,6 +127,26 @@ jobs:
             docker push "$tag"
           done
 
+      - name: 把包设为公开（否则匿名 docker pull 会 404）
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # GHCR 的包默认是 private。仓库是 public 而包是 private 时，
+          # README 里写的 `docker pull ghcr.io/…` 对任何外部用户都不成立。
+          # 失败不阻断构建（有些组织的策略不允许脚本改可见性），只提示。
+          pkg="${GITHUB_REPOSITORY#*/}"
+          code=$(curl -s -o /tmp/pkg.json -w '%{http_code}' -X PATCH \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/user/packages/container/${pkg}" \
+            -d '{"visibility":"public"}')
+          echo "PATCH visibility -> $code"
+          cat /tmp/pkg.json | head -c 300 || true
+          if [ "$code" != "200" ]; then
+            echo "::warning::未能自动设为公开，请到 Packages 设置里手动改成 public"
+          fi
+
       - name: 导出镜像为制品（可离线 docker load）
         if: github.event_name != 'pull_request'
         run: |

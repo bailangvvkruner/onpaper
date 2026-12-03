@@ -12,6 +12,14 @@ FROM rust:${RUST_VERSION}-alpine AS builder
 # 不需要 zlib/openssl。
 RUN apk add --no-cache musl-dev gcc file
 
+# **必须显式打开 crt-static**：从 Rust 1.71 起 `*-linux-musl` 默认是
+# 动态链接 musl（`ldd` 会显示 `/lib/ld-musl-x86_64.so.1`），产物仍然依赖
+# 运行时的 loader。加上这个特性后才是真正自包含的单文件，镜像我才能
+# 说「没有任何动态依赖」。
+# 只在这里设，不写进 .cargo/config.toml —— 服务器是 gnu target，
+# 带 +crt-static 去静态链 glibc 会直接链接失败。
+ENV RUSTFLAGS="-C target-feature=+crt-static"
+
 WORKDIR /build
 
 # 先只拷贝清单，用空 main 把依赖编译好并缓存成一层。
@@ -29,8 +37,11 @@ COPY assets ./assets
 # 用真实源码重新编译（touch 保证 cargo 认为 main.rs 变了）
 RUN touch src/main.rs && cargo build --release --locked
 
-# 静态产物自检：musl 下不该有任何动态依赖，混进 -sys 库会在这里断掉
-RUN file target/release/onpaper | tee /tmp/file.txt && ! grep -q "dynamically linked" /tmp/file.txt
+# 静态产物自检：真正自包含的二进制，`file` 应该报 "statically linked"。
+# 这一条不是摆设 —— Rust 1.71 之后 musl 默认动态链接，漏了 crt-static
+# 就会在这里断掉，而不是等到运行时才发现镜像里少了 loader。
+RUN file target/release/onpaper | tee /tmp/file.txt \
+    && grep -q "statically linked" /tmp/file.txt
 
 # ---------- 运行阶段 ----------
 FROM alpine:3.21 AS runtime
