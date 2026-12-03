@@ -1,24 +1,32 @@
-# 只对 musl target 生效。
+# 只对 musl target 生效，用途有两个：
 #
-# 为什么需要这些设置：
-# 1) 从 Rust 1.71 起 `*-linux-musl` 默认**动态**链接 musl，`ldd` 会显示
-#    `/lib/ld-musl-x86_64.so.1`。打开 crt-static 后才是自包含单文件，镜像里
-#    不必依赖 loader。
-# 2) 用 musl-gcc 作为链接器：交叉编译时 rustc 默认会去找 `cc`，
-#    那会把 glibc 的启动文件混进来。
+# 1) **静态链接**：从 Rust 1.71 起 `*-linux-musl` 默认动态链接 musl，
+#    `file` 会报 `dynamically linked, interpreter /lib/ld-musl-x86_64.so.1`。
+#    只加 `+crt-static` 还不够 —— rustc 默认以 PIE 构建，
+#    musl 的 PIE 仍会写进 interpreter，产物照样依赖 loader。
+#    必须同时指定 `relocation-model=static` 才是真正自包含的单文件。
+#
+# 2) **链接器**：交叉编译时 rustc 默认找 `cc`（glibc 的），会把 glibc 的
+#    启动文件混进 musl 产物。显式用 musl-gcc。
 #
 # 为什么按 target 写、而不是全局 RUSTFLAGS：
 # 全局 rustflags 对所有编译单元生效，包括 **proc-macro**。proc-macro 必须是
-# host 侧的动态库（dylib crate type），而 musl target 不支持 dylib，会直接报
+# host 侧的动态库（dylib crate type），而 musl target 不支持 dylib：
 #   error: cannot produce proc-macro for `...` as the target
 #   `x86_64-unknown-linux-musl` does not support these crate types
-# 按 target 写时，proc-macro 仍按 host（gnu）构建，正常。
+# 按 target 写时 proc-macro 仍按 host（gnu）构建，正常。
 #
 # 服务器（Debian / gnu target）不受影响：这条规则只匹配 musl。
 # 也**不要**给 gnu target 加 crt-static —— 静态链 glibc 会直接链接失败。
 [target.x86_64-unknown-linux-musl]
 linker = "musl-gcc"
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "relocation-model=static",
+]
 
 [target.aarch64-unknown-linux-musl]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "relocation-model=static",
+]

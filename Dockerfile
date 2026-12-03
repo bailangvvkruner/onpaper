@@ -42,7 +42,8 @@ RUN touch src/main.rs \
     && cargo build --release --target x86_64-unknown-linux-musl --locked
 
 # 静态产物自检：真正自包含的二进制，`file` 应该报 "statically linked"。
-# 这一条不是摆设 —— 漏了 crt-static 或者链接器错用成 cc，都会在这里断掉，
+# 这一条不是摆设 —— 漏了 crt-static、或者只加 crt-static 但仍是 PIE，
+# 都会在这里断掉（PIE 下 file 会写 interpreter /lib/ld-musl-*.so.1），
 # 而不是等到运行时才发现镜像里少了 loader。
 RUN BIN=target/x86_64-unknown-linux-musl/release/onpaper; \
     file "$BIN" | tee /tmp/file.txt; \
