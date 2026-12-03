@@ -712,7 +712,11 @@ pub async fn set_lang(
 /* ----------------------------- 订阅与索引 ----------------------------- */
 
 pub async fn feed(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    // 命中直接出字节；miss 时并发只让一个请求渲染 20 篇正文 + 双份压缩。
+    // 后台可以整关 RSS；关掉后地址直接 404，不输出任何内容。
+    if !st.data.load_full().settings.feed_enabled {
+        return file_missing(&headers);
+    }
+    // 命中直接出字节；miss 时并发只让一个请求渲染正文 + 双份压缩。
     let st2 = st.clone();
     render::cached_typed(
         &st,
@@ -728,13 +732,19 @@ fn feed_body(st: &AppState) -> anyhow::Result<(String, i64, &'static str)> {
     let base_url = st.base_url();
     let base = base_url.as_ref();
     let mut items = String::new();
-    for post in data.posts.iter().take(20) {
+    let limit = data.settings.feed_limit.clamp(0, 50);
+    for post in data.posts.iter().take(limit) {
         let (html, _) = markdown::render(&post.content);
         let full = media::enhance(&html, &st.media);
+        // 关掉全文时只留摘要，订阅器拿不到整站正文。
+        let encoded = if data.settings.feed_full_text {
+            format!("<content:encoded><![CDATA[{}]]></content:encoded>", full.replace("]]>", "]]&gt;"))
+        } else {
+            String::new()
+        };
         items.push_str(&format!(
             "<item><title>{}</title><link>{}/post/{}</link><guid isPermaLink=\"true\">{}/post/{}</guid>\
-             <pubDate>{}</pubDate><description>{}</description>\
-             <content:encoded><![CDATA[{}]]></content:encoded>{}</item>",
+             <pubDate>{}</pubDate><description>{}</description>{}{}</item>",
             xml_escape(&post.title),
             base,
             post.slug,
@@ -742,7 +752,7 @@ fn feed_body(st: &AppState) -> anyhow::Result<(String, i64, &'static str)> {
             post.slug,
             chrono_pubdate(post.sort_ts()),
             xml_escape(&post.excerpt),
-            full.replace("]]>", "]]&gt;"),
+            encoded,
             post.tags
                 .iter()
                 .map(|t| format!("<category>{}</category>", xml_escape(t)))
@@ -767,6 +777,9 @@ fn feed_body(st: &AppState) -> anyhow::Result<(String, i64, &'static str)> {
 }
 
 pub async fn sitemap(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.data.load_full().settings.sitemap_enabled {
+        return file_missing(&headers);
+    }
     let st2 = st.clone();
     render::cached_typed(
         &st,
@@ -826,7 +839,7 @@ fn robots_body(st: &AppState) -> String {
     let base = st.base_url();
     // robots.txt 的 Sitemap 只接受绝对地址。没配置对外地址时宁可不写，
     // 也不要写一条带内网端口的地址把源站暴露出去。
-    if base.is_empty() {
+    if base.is_empty() || !st.data.load_full().settings.sitemap_enabled {
         "User-agent: *\nAllow: /\nDisallow: /admin\n".to_string()
     } else {
         format!(

@@ -86,6 +86,23 @@ pub struct SettingsForm {
     pub hero_title: String,
     #[serde(default)]
     pub language: String,
+    // 扩展设置：只有 ext=1（新表单）时才应用，旧缓存表单不会把开关全关掉
+    #[serde(default)]
+    pub settings_ext: String,
+    #[serde(default)]
+    pub footer_about_url: String,
+    #[serde(default)]
+    pub footer_show_rss: String,
+    #[serde(default)]
+    pub footer_show_sitemap: String,
+    #[serde(default)]
+    pub feed_enabled: String,
+    #[serde(default)]
+    pub feed_limit: String,
+    #[serde(default)]
+    pub feed_full_text: String,
+    #[serde(default)]
+    pub sitemap_enabled: String,
     #[serde(default)]
     pub _csrf: String,
 }
@@ -749,6 +766,19 @@ fn host_of(url: &str) -> Option<String> {
     Some(host_port.split(':').next()?.to_string())
 }
 
+/// 页脚「关于」链接只接受站内路径，避免被改成外链或 javascript: 之类。
+/// 留空表示不显示这个链接。
+fn sanitize_about_url(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if !s.starts_with('/') || s.starts_with("//") || s.contains("://") || s.starts_with("/admin") {
+        return "/p/about".to_string();
+    }
+    limited(s, MAX_SETTING)
+}
+
 pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(form): Form<SettingsForm>) -> Response {
     if !csrf_ok(&st, &headers, &form._csrf) {
         tracing::warn!(target: "security", "设置保存 CSRF 校验失败");
@@ -787,6 +817,22 @@ pub async fn settings_save(State(st): State<AppState>, headers: HeaderMap, Form(
         Some(lang) => lang.code().to_string(),
         None => "zh-CN".to_string(),
     };
+
+    // 旧页面缓存提交的表单没有这些字段，保持原值，别把开关全关掉。
+    if form.settings_ext.trim() == "1" {
+        settings.footer_about_url = sanitize_about_url(&form.footer_about_url);
+        settings.footer_show_rss = form.footer_show_rss.trim() == "1";
+        settings.footer_show_sitemap = form.footer_show_sitemap.trim() == "1";
+        settings.feed_enabled = form.feed_enabled.trim() == "1";
+        settings.feed_limit = form
+            .feed_limit
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(20)
+            .clamp(0, 50);
+        settings.feed_full_text = form.feed_full_text.trim() == "1";
+        settings.sitemap_enabled = form.sitemap_enabled.trim() == "1";
+    }
     settings.updated_at = util::now_secs();
 
     if let Err(err) = st.store.save_settings(&settings) {
@@ -1924,4 +1970,19 @@ pub async fn cache_clear(State(st): State<AppState>, headers: HeaderMap, Form(fo
     }
     st.reload().await;
     Redirect::to("/admin?ok=1").into_response()
+}
+
+#[cfg(test)]
+mod exposure_settings_tests {
+    use super::sanitize_about_url;
+
+    #[test]
+    fn about_link_stays_internal() {
+        assert_eq!(sanitize_about_url("/p/about"), "/p/about");
+        assert_eq!(sanitize_about_url("  /p/hello  "), "/p/hello");
+        assert_eq!(sanitize_about_url(""), "", "留空表示隐藏链接");
+        for bad in ["https://evil.example.com", "//evil.example.com", "javascript:alert(1)", "/admin/settings"] {
+            assert_eq!(sanitize_about_url(bad), "/p/about", "拒绝 {bad}");
+        }
+    }
 }

@@ -11,6 +11,7 @@
     <h2 class="panel-title">{{ t('admin.settings.site') }}</h2>
     <form method="post" action="/admin/settings/save" class="stack-form">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="settings_ext" value="1">
       <label class="field"><span>{{ t('admin.field.site_title') }}</span><input type="text" name="title" value="{{ site.title }}" required></label>
       <label class="field"><span>{{ t('admin.field.tagline') }}</span><input type="text" name="tagline" value="{{ site.tagline }}"></label>
       <label class="field"><span>{{ t('admin.field.description') }}</span><textarea name="description" rows="2">{{ site.description }}</textarea></label>
@@ -30,6 +31,24 @@
       <label class="field"><span>{{ t('admin.field.per_page') }}</span><input type="number" name="per_page" value="{{ site.per_page }}" min="1" max="50"></label>
       <label class="field"><span>{{ t('admin.field.hero_kicker') }}</span><input type="text" name="hero_kicker" value="{{ site.hero_kicker }}"></label>
       <label class="field"><span>{{ t('admin.field.hero_title') }}</span><input type="text" name="hero_title" value="{{ site.hero_title }}"></label>
+
+      <h3 class="field-group-title">{{ t('admin.field.exposure_title') }}</h3>
+      <label class="field">
+        <span>{{ t('admin.field.footer_about_url') }}</span>
+        <input type="text" name="footer_about_url" value="{{ site.footer_about_url }}" placeholder="/p/about">
+        <small class="field-hint">{{ t('admin.field.footer_about_url_hint') }}</small>
+      </label>
+      <label class="check-row"><input type="checkbox" name="footer_show_rss" value="1"{% if site.footer_show_rss %} checked{% endif %}> {{ t('admin.field.footer_show_rss') }}</label>
+      <label class="check-row"><input type="checkbox" name="footer_show_sitemap" value="1"{% if site.footer_show_sitemap %} checked{% endif %}> {{ t('admin.field.footer_show_sitemap') }}</label>
+      <label class="field">
+        <span>{{ t('admin.field.feed_limit') }}</span>
+        <input type="number" name="feed_limit" value="{{ site.feed_limit }}" min="0" max="50">
+        <small class="field-hint">{{ t('admin.field.feed_limit_hint') }}</small>
+      </label>
+      <label class="check-row"><input type="checkbox" name="feed_full_text" value="1"{% if site.feed_full_text %} checked{% endif %}> {{ t('admin.field.feed_full_text') }}</label>
+      <label class="check-row"><input type="checkbox" name="feed_enabled" value="1"{% if site.feed_enabled %} checked{% endif %}> {{ t('admin.field.feed_enabled') }}</label>
+      <label class="check-row"><input type="checkbox" name="sitemap_enabled" value="1"{% if site.sitemap_enabled %} checked{% endif %}> {{ t('admin.field.sitemap_enabled') }}</label>
+
       <label class="field">
         <span>{{ t('admin.field.language') }}</span>
         <select name="language">

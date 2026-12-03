@@ -72,11 +72,45 @@ pub struct Settings {
     /// 站点默认界面语言：zh-CN / en。旧数据没有这一项时按中文兜底。
     #[serde(default = "default_language")]
     pub language: String,
+
+    // 以下都是后加的，旧库缺字段时必须走 default，不能让整份设置反序列化失败。
+    /// 页脚「关于」链接；留空则不显示该链接。只接受站内路径。
+    #[serde(default = "default_about_url")]
+    pub footer_about_url: String,
+    #[serde(default = "default_true")]
+    pub footer_show_rss: bool,
+    #[serde(default = "default_true")]
+    pub footer_show_sitemap: bool,
+    /// RSS 是否对外开放。关掉后 /feed.xml 返回 404。
+    #[serde(default = "default_true")]
+    pub feed_enabled: bool,
+    /// RSS 输出篇数，0 表示一条不出。
+    #[serde(default = "default_feed_limit")]
+    pub feed_limit: usize,
+    /// RSS 是否输出全文；关掉只给摘要，避免整站内容被订阅器抓走。
+    #[serde(default = "default_true")]
+    pub feed_full_text: bool,
+    /// Sitemap 是否对外开放。关掉后 /sitemap.xml 返回 404。
+    #[serde(default = "default_true")]
+    pub sitemap_enabled: bool,
+
     pub updated_at: i64,
 }
 
 fn default_language() -> String {
     "zh-CN".into()
+}
+
+fn default_about_url() -> String {
+    "/p/about".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_feed_limit() -> usize {
+    20
 }
 
 impl Default for Settings {
@@ -92,6 +126,13 @@ impl Default for Settings {
             hero_kicker: "Engineer · Write · Read".into(),
             hero_title: "写代码，也写点别的。".into(),
             language: "zh-CN".into(),
+            footer_about_url: "/p/about".into(),
+            footer_show_rss: true,
+            footer_show_sitemap: true,
+            feed_enabled: true,
+            feed_limit: 20,
+            feed_full_text: true,
+            sitemap_enabled: true,
             updated_at: 0,
         }
     }

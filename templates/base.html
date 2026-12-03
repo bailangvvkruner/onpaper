@@ -60,12 +60,9 @@
   <div class="shell footer-inner">
     <p class="footer-text">© {{ site.author }} · {{ site.footer }}</p>
     <p class="footer-meta">
-      <a href="/p/about">{{ t('footer.about') }}</a>
-      <span class="dot">·</span>
-      <a href="/feed.xml">RSS</a>
-      <span class="dot">·</span>
-      <a href="/sitemap.xml">Sitemap</a>
-      <span class="dot">·</span>
+      {% if site.footer_about_url %}<a href="{{ site.footer_about_url }}">{{ t('footer.about') }}</a><span class="dot">·</span>{% endif %}
+      {% if site.footer_show_rss %}<a href="/feed.xml">RSS</a><span class="dot">·</span>{% endif %}
+      {% if site.footer_show_sitemap %}<a href="/sitemap.xml">Sitemap</a><span class="dot">·</span>{% endif %}
       <span>OnPaper</span>
     </p>
   </div>
