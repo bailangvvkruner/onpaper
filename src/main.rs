@@ -415,7 +415,14 @@ async fn run() -> anyhow::Result<()> {
             loop {
                 let data = state.data.load_full();
                 match backup::write_snapshot(&state.cfg.data_dir, &data, &state.media.list()) {
-                    Ok(name) => tracing::info!("已生成每日快照 {name}"),
+                    Ok(name) => {
+                        tracing::info!("已生成每日快照 {name}");
+                        // 注释一直写着「保留最近 7 份」，但从来没真的清过 ——
+                        // 一年下来 365 个 JSON，小博客也能堆到几十 MB，
+                        // 而 /data 常常挂在小容量云盘上。prune 只删自己写的
+                        // backup-*.json，不会碰别的文件。
+                        backup::prune(&state.cfg.data_dir, 7);
+                    }
                     Err(err) => tracing::warn!("生成快照失败: {err:#}"),
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;

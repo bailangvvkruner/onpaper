@@ -1404,8 +1404,13 @@ pub async fn backup_snapshot(State(st): State<AppState>, headers: HeaderMap, For
     }
     let data = st.data.load_full();
     match backup::write_snapshot(&st.cfg.data_dir, &data, &st.media.list()) {
-        Ok(name) => Redirect::to(&format!("/admin/backup?ok=1&detail={}", urlencode(&format!("已创建快照 {name}"))))
-            .into_response(),
+        Ok(name) => {
+            // 手动快照同样要限份数：用户连点几次就能把 /data 塞满，
+            // 而 /data 常常挂在小容量云盘上。定时任务那边的 prune 管不到这里。
+            backup::prune(&st.cfg.data_dir, 7);
+            Redirect::to(&format!("/admin/backup?ok=1&detail={}", urlencode(&format!("已创建快照 {name}"))))
+                .into_response()
+        }
         Err(err) => {
             tracing::error!("创建快照失败: {err:#}");
             Redirect::to(&format!("/admin/backup?error={}", urlencode("创建快照失败，请查看日志"))).into_response()

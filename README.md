@@ -296,6 +296,17 @@ docker run -d --name onpaper -p 8080:8080 -v onpaper-data:/data \
 
 打开 `http://localhost:8080`，后台在 `/admin`。
 
+### 4.1 在 1Panel / 群晖 / Portainer 里部署
+
+完整步骤见 **[docs/1panel.md](docs/1panel.md)**，这里只给结论：
+
+| 方式 | 需要什么 | 适合 |
+| --- | --- | --- |
+| **导入镜像包** | 浏览器能打开 GitHub Releases | 最省事，零配置 |
+| **从 GHCR 拉** | 一个带 `read:packages` 的 PAT，填进 1Panel 的镜像仓库 | 想跟着 `latest` 自动更新 |
+
+两条路都能用，GHCR 的包**不需要改成公开**——私有包配个只读 token 就能拉。
+
 > **首次启动会随机生成管理员密码**，打印在日志里（搜「初始密码」），
 > 同时写入容器的 `/data/initial-admin.txt`：
 > `docker compose logs onpaper | grep 初始密码`。

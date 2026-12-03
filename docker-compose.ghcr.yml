@@ -1,0 +1,62 @@
+# OnPaper 一键启动
+#
+# 两种用法，选一个：
+#
+#   1) 用官方镜像（不需要 clone 源码，1Panel / 群晖 / Portainer 都适用）
+#        docker compose -f docker-compose.ghcr.yml up -d
+#
+#   2) 从本地源码构建（改了代码、或想自己编）
+#        docker compose up -d --build
+#
+# 首次启动会随机生成管理员密码，写在容器的 /data/initial-admin.txt，
+# 同时打印在 `docker compose logs` 里（搜「初始密码」）。
+# 想固定账号密码，复制 .env.example 为 .env 后填写，再 docker compose up -d
+
+services:
+  onpaper:
+    # 不写 build 段（本文件也可能被 pull 场景直接使用）；
+    # 想本地构建请用 docker-compose.yml。
+    image: "${ONPAPER_IMAGE:-ghcr.io/q815881722/onpaper:latest}"
+    container_name: onpaper
+    restart: unless-stopped
+    ports:
+      - "${ONPAPER_PORT:-8080}:8080"
+    environment:
+      # 首次启动时创建管理员用；库里已存在账号后这两项不再生效
+      ONPAPER_ADMIN_USER: "${ONPAPER_ADMIN_USER:-admin}"
+      # 刻意不设默认值：留空时程序随机生成密码并写入 /data/initial-admin.txt。
+      # 写死 admin 等于「部署完就被接管」——扫描器第一件事就是试 admin/admin。
+      ONPAPER_ADMIN_PASS: "${ONPAPER_ADMIN_PASS:-}"
+      # 站点对外地址，影响 RSS / sitemap / 分享链接
+      ONPAPER_BASE_URL: "${ONPAPER_BASE_URL:-http://localhost:8080}"
+      # 工作线程数，建议等于可用 CPU 核数
+      ONPAPER_WORKERS: "${ONPAPER_WORKERS:-2}"
+      # 放在 Nginx / Caddy 后面时改成 1，才会信任 X-Forwarded-For
+      ONPAPER_TRUST_PROXY: "${ONPAPER_TRUST_PROXY:-0}"
+      # 反代层数：XFF 自右向左数第 N 个才是真实客户端。
+      # CDN + Nginx 两层就设 2，设错会让限速把 CDN 节点当成同一个用户。
+      ONPAPER_TRUSTED_HOPS: "${ONPAPER_TRUSTED_HOPS:-1}"
+      # HTTPS 在反代上终止、BASE_URL 又是空的时候，需要显式打开才会加 Secure
+      ONPAPER_SECURE: "${ONPAPER_SECURE:-0}"
+      TZ: "${TZ:-Asia/Shanghai}"
+      RUST_LOG: "${RUST_LOG:-onpaper=info}"
+    volumes:
+      - onpaper-data:/data
+    healthcheck:
+      # 运行时镜像是 alpine，里面没有 curl（我们刻意不装，省 8MB）。
+      # busybox 自带 wget，用它。
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  onpaper-data:

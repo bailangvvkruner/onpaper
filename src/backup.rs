@@ -653,7 +653,12 @@ pub fn list_snapshots(data_dir: &std::path::Path) -> Vec<(String, u64, i64)> {
 }
 
 /// 只保留最近 keep 份
+///
+/// 按**修改时间**降序保留，与文件名里的时间戳无关 —— 文件名可能被用户
+/// 手工改过，mtime 才是「实际写盘时间」。`keep` 至少为 1，传 0 会被
+/// 抬到 1：否则一次误传就把所有快照删光，而这是唯一的本地回滚手段。
 pub fn prune(data_dir: &std::path::Path, keep: usize) {
+    let keep = keep.max(1);
     let items = list_snapshots(data_dir);
     if items.len() <= keep {
         return;
@@ -681,6 +686,60 @@ pub fn safe_snapshot_name(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 快照只留最近 N 份。以前注释写着「保留最近 7 份」，但从来没调用过
+    /// prune —— 一年下来 365 个 JSON，而 /data 常常挂在小容量云盘上。
+    /// 这里锁住两个行为：数量上限、以及保留的是**最新**的那些。
+    #[test]
+    fn prune_keeps_newest_and_never_wipes_everything() {
+        let dir = std::env::temp_dir().join(format!("onpaper-prune-{}", crate::security::random_hex(6)));
+        let snaps = snapshot_dir(&dir);
+        std::fs::create_dir_all(&snaps).unwrap();
+
+        // 造 10 份，文件名时间戳递增，同时把 mtime 也设成递增
+        for i in 0..10 {
+            let name = format!("backup-202612{:02}1200.json", i + 1);
+            let path = snaps.join(&name);
+            std::fs::write(&path, b"{}").unwrap();
+            // 每份间隔一天，保证 mtime 严格递增（list_snapshots 按 mtime 排序）
+            let secs = 1_800_000_000u64 + (i as u64) * 86400;
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            let ft = filetime_from(t);
+            set_mtime(&path, ft);
+        }
+
+        prune(&dir, 7);
+        let left = list_snapshots(&dir);
+        assert_eq!(left.len(), 7, "必须只留 7 份");
+        // 最新的那一份一定还在
+        assert!(
+            left.iter().any(|(n, _, _)| n == "backup-202612101200.json"),
+            "最新的一份不能被删"
+        );
+        // 最旧的三份必须没了
+        for i in 1..=3 {
+            let gone = format!("backup-202612{:02}1200.json", i);
+            assert!(!left.iter().any(|(n, _, _)| *n == gone), "{gone} 应已删除");
+        }
+
+        // keep=0 会被抬到 1：这是唯一的本地回滚手段，不能一次误传就清空
+        prune(&dir, 0);
+        assert_eq!(list_snapshots(&dir).len(), 1, "keep=0 也必须留 1 份");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 跨平台设置 mtime：std 没有稳定 API，只能借 filetime 或外部命令。
+    /// 这里退而求其次 —— 用 `File::set_times`（1.75+ 稳定）。
+    fn filetime_from(t: std::time::SystemTime) -> std::fs::FileTimes {
+        std::fs::FileTimes::new().set_modified(t)
+    }
+
+    fn set_mtime(path: &std::path::Path, t: std::fs::FileTimes) {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+            let _ = f.set_times(t);
+        }
+    }
 
     #[test]
     fn frontmatter_roundtrip() {

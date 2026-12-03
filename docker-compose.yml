@@ -35,7 +35,10 @@ services:
     volumes:
       - onpaper-data:/data
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      # 运行时镜像是 alpine，里面没有 curl（我们刻意不装，省 8MB）。
+      # 以前这里写 curl，健康检查必然一直失败 —— 容器状态永远是 unhealthy，
+      # 1Panel / Portainer 上看着像挂了。busybox 自带 wget，用它。
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
       interval: 30s
       timeout: 3s
       retries: 3
